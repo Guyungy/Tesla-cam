@@ -5,7 +5,14 @@ import {
   probeDurationFromUrl,
   probeMp4DurationFromFile,
 } from './probeMp4Duration';
-import type { CamFootage, CamName, CamSegment, SEIDataPoint } from './types';
+import { isTeslaFile, mediaUrlFor } from './teslaFile';
+import type {
+  CamFootage,
+  CamName,
+  CamSegment,
+  FileLike,
+  SEIDataPoint,
+} from './types';
 
 const CONCURRENCY = 6;
 
@@ -52,14 +59,19 @@ function resolveCamName(fileName: string): CamName | undefined {
  * Uses MP4 box probing (parallel) instead of per-file <video> metadata loads.
  */
 export async function genFootage(
-  files: File[],
+  files: FileLike[],
   onProgress?: (current: number, total: number) => void,
 ): Promise<CamFootage> {
   const urls: string[] = [];
   const map: Record<string, CamSegment> = {};
 
-  // Create object URLs synchronously (cheap); probe durations in parallel.
-  type Job = { file: File; camName: CamName; segName: string; fileURL: string };
+  // Create media URLs synchronously (cheap); probe durations in parallel.
+  type Job = {
+    file: FileLike;
+    camName: CamName;
+    segName: string;
+    fileURL: string;
+  };
   const jobs: Job[] = [];
 
   for (const file of files) {
@@ -69,7 +81,8 @@ export async function genFootage(
     if (!map[segName]) {
       map[segName] = { name: segName, duration: 0, startSeconds: 0 };
     }
-    const fileURL = URL.createObjectURL(file);
+    // Path-backed files stream via teslacam://; picker files get a blob URL.
+    const fileURL = mediaUrlFor(file);
     urls.push(fileURL);
     map[segName][camName] = fileURL;
     jobs.push({ file, camName, segName, fileURL });
@@ -117,7 +130,7 @@ export async function genFootage(
 /** Extract one segment's SEI on a dedicated worker (off the main thread). */
 function extractSegmentSEIViaWorker(
   worker: Worker,
-  file: File,
+  file: FileLike,
   startSeconds: number,
   duration: number,
   id: number,
@@ -142,10 +155,10 @@ function extractSegmentSEIViaWorker(
  * falls back to in-thread parsing when workers are unavailable.
  */
 export async function extractFootageSEI(
-  files: File[],
+  files: FileLike[],
   footage: CamFootage,
 ): Promise<SEIDataPoint[] | undefined> {
-  const frontFiles: Record<string, File> = {};
+  const frontFiles: Record<string, FileLike> = {};
   for (const file of files) {
     const name = file.name.slice(0, 19);
     const restName = file.name.slice(20);
@@ -160,8 +173,14 @@ export async function extractFootageSEI(
   const frontJobs = footage.segments
     .map((seg) => ({ seg, file: frontFiles[seg.name] }))
     .filter(
-      (j): j is { seg: (typeof footage.segments)[0]; file: File } => !!j.file,
+      (j): j is { seg: (typeof footage.segments)[0]; file: FileLike } =>
+        !!j.file,
     );
+
+  // Path-backed files can't be structured-cloned into a worker (their read
+  // methods would be dropped), and the worker would have no way to range-read
+  // them — parse those on the main thread via the teslacam:// protocol.
+  const usesPathFiles = frontJobs.some((j) => isTeslaFile(j.file));
 
   const WORKERS = 2;
   let workers: Worker[] = [];
@@ -178,7 +197,7 @@ export async function extractFootageSEI(
   }
 
   try {
-    if (workers.length > 0) {
+    if (workers.length > 0 && !usesPathFiles) {
       let jobId = 0;
       await mapPool(frontJobs, workers.length, async ({ seg, file }, index) => {
         const worker = workers[index % workers.length];

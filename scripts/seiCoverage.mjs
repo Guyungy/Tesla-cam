@@ -40,7 +40,11 @@ function hasSei(file) {
       const n = buf.readUInt32BE(c);
       c += 4;
       if (n < 1 || c + n > buf.length) break;
-      if ((buf[c] & 0x1f) === 6) return true;
+      // Match the app's extractor (parseMdatNals): only user-data SEI with
+      // payload type 5 carries telemetry. Nal type 6 alone (e.g. HDR/pic-timing
+      // SEI) would inflate the coverage report with clips that extract to zero
+      // messages.
+      if ((buf[c] & 0x1f) === 6 && buf[c + 1] === 5) return true;
       c += n;
     }
     return false;

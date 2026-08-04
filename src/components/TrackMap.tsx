@@ -1,4 +1,3 @@
-import clsx from 'clsx';
 import { useMemo, useState } from 'react';
 import { IoMapOutline } from 'react-icons/io5';
 
@@ -80,10 +79,13 @@ export function TrackMap({ data, playedSeconds }: Props) {
 
   const projected = useMemo(() => projectTrack(data), [data]);
 
-  // Index of the last projected point at/before the playhead
+  // Index of the last projected point at/before the playhead. -1 when the
+  // playhead is before the first GPS sample (e.g. GPS only begins a few
+  // seconds in) — do not snap the marker to the start of the track there.
   const currentIndex = useMemo(() => {
-    if (!projected) return 0;
+    if (!projected) return -1;
     const pts = projected.points;
+    if (playedSeconds < pts[0].offsetSeconds) return -1;
     let lo = 0;
     let hi = pts.length - 1;
     while (lo < hi) {
@@ -100,7 +102,7 @@ export function TrackMap({ data, playedSeconds }: Props) {
   const traveledPath = traveled
     .map((p, i) => `${i === 0 ? 'M' : 'L'}${p.x.toFixed(1)},${p.y.toFixed(1)}`)
     .join(' ');
-  const cur = projected.points[currentIndex];
+  const cur = currentIndex >= 0 ? projected.points[currentIndex] : null;
 
   if (collapsed) {
     return (
@@ -156,16 +158,18 @@ export function TrackMap({ data, playedSeconds }: Props) {
           r="3"
           fill="rgba(255,255,255,0.5)"
         />
-        {/* Playhead */}
-        <circle
-          className={clsx('transition-all duration-200')}
-          cx={cur.x}
-          cy={cur.y}
-          r="4.5"
-          fill="#e82127"
-          stroke="white"
-          strokeWidth="1.5"
-        />
+        {/* Playhead (hidden while the playhead is before the first GPS sample) */}
+        {cur && (
+          <circle
+            className="transition-all duration-200"
+            cx={cur.x}
+            cy={cur.y}
+            r="4.5"
+            fill="#e82127"
+            stroke="white"
+            strokeWidth="1.5"
+          />
+        )}
       </svg>
     </div>
   );

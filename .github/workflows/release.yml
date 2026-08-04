@@ -28,8 +28,11 @@ jobs:
           npx tsc -p tsconfig.electron.json
           npx vite build
 
+      - name: Run tests
+        run: npx playwright test
+
       - name: Package Windows installer
-        run: npx electron-builder --win --config.win.signAndEditExecutable=false
+        run: npx electron-builder --win --config.win.signAndEditExecutable=false --publish never
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -61,8 +64,11 @@ jobs:
           npx tsc -p tsconfig.electron.json
           npx vite build
 
+      - name: Run tests
+        run: npx playwright test
+
       - name: Package macOS DMG
-        run: npx electron-builder --mac
+        run: npx electron-builder --mac --publish never
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 

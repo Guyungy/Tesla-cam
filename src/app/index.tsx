@@ -1,7 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { useI18n } from '../i18n';
-import { type CamClip, genClips } from '../utils';
+import {
+  type CamClip,
+  detectTeslacamDrives,
+  type FileLike,
+  genClips,
+  loadTeslacamFiles,
+  type TeslaDrive,
+} from '../utils';
 import { Home } from './Home';
 
 const LAST_FOLDER_KEY = 'tesla-cam-last-folder';
@@ -59,6 +66,12 @@ export function App() {
   });
   const inputEl = useRef<HTMLInputElement>(null);
 
+  // Auto-detect / auto-import a connected TeslaCam drive.
+  const [drives, setDrives] = useState<TeslaDrive[]>([]);
+  const clipsRef = useRef(clips);
+  clipsRef.current = clips;
+  const importedRootsRef = useRef(new Set<string>());
+
   useEffect(() => {
     if (inputEl.current) {
       inputEl.current.setAttribute('webkitdirectory', '');
@@ -67,7 +80,7 @@ export function App() {
   }, []);
 
   const loadClips = useCallback(
-    async (files: FileList | File[], folderName?: string) => {
+    async (files: FileList | FileLike[], folderName?: string) => {
       if (
         !files ||
         (Array.isArray(files) ? files.length === 0 : files.length === 0)
@@ -96,6 +109,55 @@ export function App() {
     },
     [],
   );
+
+  // Auto-import a detected drive: wrap its files as TeslaFiles and load them.
+  const importFromDrive = useCallback(
+    async (root: string, label?: string) => {
+      importedRootsRef.current.add(root);
+      try {
+        const files = await loadTeslacamFiles(root);
+        if (files.length === 0) {
+          importedRootsRef.current.delete(root);
+          return;
+        }
+        await loadClips(files, label ?? root);
+      } catch (e) {
+        console.warn(`[AutoImport] failed to read ${root}:`, e);
+        importedRootsRef.current.delete(root);
+      }
+    },
+    [loadClips],
+  );
+
+  // Poll for drives; auto-import the first detected one when nothing is loaded.
+  useEffect(() => {
+    let cancelled = false;
+    const check = async () => {
+      if (!window.electronAPI?.detectTeslacamDrives) return;
+      let found: TeslaDrive[];
+      try {
+        found = await detectTeslacamDrives();
+      } catch {
+        return;
+      }
+      if (cancelled) return;
+      setDrives(found);
+      if (found.length > 0 && clipsRef.current.length === 0) {
+        const next = found.find((d) => !importedRootsRef.current.has(d.root));
+        if (next) await importFromDrive(next.root, next.label);
+      }
+    };
+    void check();
+    const timer = setInterval(check, 5000);
+    const unsub = window.electronAPI?.onTeslacamChanged?.(() => {
+      void check();
+    });
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+      unsub?.();
+    };
+  }, [importFromDrive]);
 
   // ── Drag & Drop ──
   const dragCountRef = useRef(0);
@@ -172,6 +234,21 @@ export function App() {
           setClips((current) => current.filter((item) => item !== clip));
         }}
       />
+
+      {/* Auto-imported drive indicator — hidden once its clips are loaded */}
+      {drives.length > 0 &&
+        !clips.some((c) =>
+          (c.sourcePaths?.[0] ?? '').startsWith(drives[0].root),
+        ) && (
+          <button
+            onClick={() => importFromDrive(drives[0].root, drives[0].label)}
+            className="glass-panel fixed top-12 left-1/2 z-[60] flex -translate-x-1/2 items-center gap-2 rounded-full px-3 py-1.5 text-xs text-neutral-300 transition-colors hover:bg-white/10 hover:text-white"
+            title={t('drive.reimport')}
+          >
+            <span className="h-2 w-2 animate-pulse rounded-full bg-green-500" />
+            {t('drive.detected', { label: drives[0].label })}
+          </button>
+        )}
 
       {/* Hidden File Input */}
       <input

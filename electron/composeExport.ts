@@ -78,6 +78,8 @@ type Piece = {
   path: string;
   trimStart: number;
   trimDuration: number;
+  /** Start of this piece within the export window (seconds, relative to window start). */
+  windowStart: number;
 };
 
 const CELL_W = 960;
@@ -259,6 +261,7 @@ export function collectCamPieces(
       path,
       trimStart: Math.max(0, overlapStart - segStart),
       trimDuration: overlapEnd - overlapStart,
+      windowStart: overlapStart - rangeStart,
     });
   }
   return pieces;
@@ -392,16 +395,46 @@ export function prepareComposeExport(
         `color=c=black:s=${even(cellW)}x${even(cellH)}:d=${req.durationSeconds.toFixed(3)}:r=${fps}[${concatOut}raw]`,
       );
     } else {
+      // Build a contiguous timeline: trimmed pieces interleaved with black
+      // fills for any gaps. A camera missing in a MIDDLE segment used to
+      // silently shorten that camera's concat, and since xstack stops at the
+      // shortest input, the whole export got truncated with no error.
+      const gapFill = (label: string, seconds: number) => {
+        filterParts.push(
+          `color=c=black:s=${even(cellW)}x${even(cellH)}:d=${seconds.toFixed(3)}:r=${fps}[${label}]`,
+        );
+      };
+
+      let windowCursor = 0; // seconds consumed so far within the export window
       for (let p = 0; p < group.pieces.length; p++) {
         const piece = group.pieces[p];
+        const gap = piece.windowStart - windowCursor;
+        if (gap > 0.01) {
+          const gapLab = `gap${g}_${p}`;
+          gapFill(gapLab, gap);
+          pieceLabels.push(`[${gapLab}]`);
+        }
         const inIdx = group.inputOffset + p;
         const lab = `c${g}p${p}`;
         const trimStart = Math.max(0, piece.trimStart);
         const trimDur = Math.max(0.04, piece.trimDuration);
+        // Trim + normalize rate, then scale to the cell BEFORE the concat.
+        // FFmpeg's concat rejects inputs with mismatched dimensions, and the
+        // black gap fills are already cell-sized — so pieces must be too.
         filterParts.push(
-          `[${inIdx}:v]trim=start=${trimStart.toFixed(3)}:duration=${trimDur.toFixed(3)},setpts=PTS-STARTPTS,fps=${fps}[${lab}]`,
+          `[${inIdx}:v]trim=start=${trimStart.toFixed(3)}:duration=${trimDur.toFixed(3)},setpts=PTS-STARTPTS,fps=${fps}[${lab}raw]`,
+        );
+        filterParts.push(
+          `[${lab}raw]scale=${even(cellW)}:${even(cellH)}:force_original_aspect_ratio=decrease,pad=${even(cellW)}:${even(cellH)}:(ow-iw)/2:(oh-ih)/2:black[${lab}]`,
         );
         pieceLabels.push(`[${lab}]`);
+        windowCursor = Math.max(windowCursor, piece.windowStart + trimDur);
+      }
+
+      const trailingGap = req.durationSeconds - windowCursor;
+      if (trailingGap > 0.01) {
+        gapFill(`gap${g}_end`, trailingGap);
+        pieceLabels.push(`[gap${g}_end]`);
       }
 
       if (pieceLabels.length === 1) {
@@ -414,7 +447,10 @@ export function prepareComposeExport(
     }
 
     const label = camLabels[group.cam];
-    let scaleChain = `[${concatOut}raw]scale=${even(cellW)}:${even(cellH)}:force_original_aspect_ratio=decrease,pad=${even(cellW)}:${even(cellH)}:(ow-iw)/2:(oh-ih)/2:black`;
+    // Streams are already cell-sized (pieces are scaled pre-concat and gap
+    // fills are generated at cell size), so only the optional camera label
+    // remains — no second scale pass needed.
+    let finalChain = `[${concatOut}raw]`;
     if (label) {
       // Label metrics track the canvas overlay (labelFontSize = 14 * scale)
       // instead of a fixed 18px that vanishes at export resolutions.
@@ -427,10 +463,12 @@ export function prepareComposeExport(
         `fontsize=${labelFont}:fontcolor=white@0.9:box=1:boxcolor=black@0.5:` +
           `boxborderw=${labelPad}:x=w-tw-${labelMargin}:y=h-th-${labelMargin}`,
       );
-      if (dt) scaleChain += `,${dt}`;
+      finalChain += dt || 'copy';
+    } else {
+      finalChain += 'copy';
     }
-    scaleChain += `[${concatOut}]`;
-    filterParts.push(scaleChain);
+    finalChain += `[${concatOut}]`;
+    filterParts.push(finalChain);
     scaledPads.push(`[${concatOut}]`);
   }
 

@@ -3,27 +3,23 @@ import dayjs from 'dayjs';
 import { parseClipType, parseSaveType } from './parseFileType';
 import { parseTime } from './parseTime';
 import { readEvent } from './readEvent';
-import type { CamClip } from './types';
+import { sourcePathFor } from './teslaFile';
+import type { CamClip, FileLike } from './types';
 
 const recentDirName = 'RecentClips';
 
-function resolveSourcePath(file: File): string | undefined {
-  const legacyPath = (file as File & { path?: string }).path;
-  if (legacyPath) return legacyPath;
-
-  try {
-    const resolved = window.electronAPI?.getPathForFile(file);
-    return resolved || undefined;
-  } catch {
-    return undefined;
-  }
+function resolveSourcePath(file: FileLike): string | undefined {
+  return sourcePathFor(file);
 }
 
-export async function genClips(files: FileList | File[]): Promise<CamClip[]> {
+export async function genClips(
+  files: FileList | FileLike[],
+): Promise<CamClip[]> {
   const map: Record<string, CamClip> = {};
 
   for (const file of files) {
-    const paths = file.webkitRelativePath.split('/');
+    const relPath = file.webkitRelativePath ?? '';
+    const paths = relPath.split('/');
     const parentDir = paths.at(-2);
     if (!parentDir) {
       continue;

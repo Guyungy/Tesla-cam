@@ -1,10 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 
+import type { FileLike } from '../utils';
+import { mediaUrlFor } from '../utils';
+
 type Props = {
   /** Pre-rendered thumb.png when the clip folder ships one */
-  file?: File;
+  file?: FileLike;
   /** Fallback: a video file to extract a poster frame from (lazy) */
-  videoFile?: File;
+  videoFile?: FileLike;
   /** Stable cache key (clip name) so frames are generated once per clip */
   cacheKey?: string;
 };
@@ -15,8 +18,18 @@ type Props = {
 
 const frameCache = new Map<string, string>();
 const GEN_CONCURRENCY = 2;
+const FRAME_CACHE_MAX = 400;
 let activeJobs = 0;
 const pending: (() => void)[] = [];
+
+/** Insert a poster frame into the cache, evicting the oldest entry past the cap. */
+function cacheFrame(key: string, url: string) {
+  frameCache.set(key, url);
+  if (frameCache.size > FRAME_CACHE_MAX) {
+    const oldest = frameCache.keys().next().value;
+    if (oldest !== undefined) frameCache.delete(oldest);
+  }
+}
 
 function schedule(run: () => Promise<void>) {
   const start = () => {
@@ -30,9 +43,9 @@ function schedule(run: () => Promise<void>) {
   else pending.push(start);
 }
 
-function extractPosterFrame(videoFile: File): Promise<string | null> {
+function extractPosterFrame(videoFile: FileLike): Promise<string | null> {
   return new Promise((resolve) => {
-    const url = URL.createObjectURL(videoFile);
+    const url = mediaUrlFor(videoFile);
     const video = document.createElement('video');
     video.preload = 'metadata';
     video.muted = true;
@@ -44,7 +57,7 @@ function extractPosterFrame(videoFile: File): Promise<string | null> {
       settled = true;
       video.removeAttribute('src');
       video.load();
-      URL.revokeObjectURL(url);
+      if (!url.startsWith('teslacam:')) URL.revokeObjectURL(url);
       resolve(result);
     };
 
@@ -88,9 +101,11 @@ export function Thumb({ file, videoFile, cacheKey }: Props) {
   // Prefer the shipped thumb.png
   useEffect(() => {
     if (!file) return;
-    const url = URL.createObjectURL(file);
+    const url = mediaUrlFor(file);
     setSrc(url);
-    return () => URL.revokeObjectURL(url);
+    return () => {
+      if (!url.startsWith('teslacam:')) URL.revokeObjectURL(url);
+    };
   }, [file]);
 
   // Otherwise lazily extract a poster frame when scrolled into view
@@ -114,7 +129,7 @@ export function Thumb({ file, videoFile, cacheKey }: Props) {
         }
         const dataUrl = await extractPosterFrame(videoFile);
         if (dataUrl) {
-          frameCache.set(cacheKey, dataUrl);
+          cacheFrame(cacheKey, dataUrl);
           if (!cancelled) setSrc(dataUrl);
         }
       });

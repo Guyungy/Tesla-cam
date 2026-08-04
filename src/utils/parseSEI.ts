@@ -1,4 +1,4 @@
-import type { APStatus, GearState, SEIDataPoint } from './types';
+import type { APStatus, FileLike, GearState, SEIDataPoint } from './types';
 
 /** Raw parsed SEI message matching the Tesla protobuf schema */
 export interface RawSEIMessage {
@@ -27,7 +27,9 @@ export interface RawSEIMessage {
  * Prefer streaming box walk + chunked mdat reads for large files; fall back to
  * full ArrayBuffer only when progressive reads fail.
  */
-export async function extractSEIFromFile(file: File): Promise<RawSEIMessage[]> {
+export async function extractSEIFromFile(
+  file: FileLike,
+): Promise<RawSEIMessage[]> {
   try {
     const streamed = await extractSEIFromFileStreaming(file);
     if (streamed !== null) return streamed;
@@ -37,10 +39,17 @@ export async function extractSEIFromFile(file: File): Promise<RawSEIMessage[]> {
       e,
     );
   }
+  // A path-backed file (teslacam://) must not fall back to a whole-file read —
+  // that would fetch a multi-GB clip into memory. Streaming is the only path.
+  if ((file as unknown as { url?: string }).url !== undefined) {
+    return [];
+  }
   return extractSEIFromFullBuffer(file);
 }
 
-async function extractSEIFromFullBuffer(file: File): Promise<RawSEIMessage[]> {
+async function extractSEIFromFullBuffer(
+  file: FileLike,
+): Promise<RawSEIMessage[]> {
   const buffer = await file.arrayBuffer();
   const view = new DataView(buffer);
   const data = new Uint8Array(buffer);
@@ -57,7 +66,7 @@ async function extractSEIFromFullBuffer(file: File): Promise<RawSEIMessage[]> {
  * Returns null if mdat cannot be located.
  */
 async function extractSEIFromFileStreaming(
-  file: File,
+  file: FileLike,
 ): Promise<RawSEIMessage[] | null> {
   const fileSize = file.size;
   if (fileSize <= 0) return [];
@@ -153,7 +162,7 @@ function parseMdatNals(
 }
 
 async function parseMdatNalsChunked(
-  file: File,
+  file: FileLike,
   mdatOffset: number,
   mdatSize: number,
 ): Promise<RawSEIMessage[]> {

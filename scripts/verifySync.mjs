@@ -20,6 +20,12 @@ const read = () =>
     const str = t.match(/STR\|(-?[\d-]+)°/)?.[1] ?? '?';
     const nums = t.match(/THR\|(-{2}|\d+)\|BRK\|(-{2}|\d+)/);
     const v = document.querySelector('video');
+    // The dashboard's clock — a frozen dashboard leaves this stuck even when
+    // the car is parked (P/0 is otherwise indistinguishable from frozen).
+    const time =
+      document
+        .querySelector('span.text-lg.tabular-nums')
+        ?.textContent?.trim() ?? null;
     // Which gear chip is highlighted (non-dim)
     const gear =
       [...document.querySelectorAll('div')]
@@ -37,6 +43,7 @@ const read = () =>
       str,
       thr: nums?.[1] ?? '?',
       brk: nums?.[2] ?? '?',
+      time,
     };
   });
 
@@ -70,10 +77,14 @@ console.log(
   `  any '--' placeholders : ${rows.some((r) => [r.speed, r.thr, r.brk].includes('--'))}`,
 );
 // Parked footage (Sentry) is legitimately constant: gear P, no speed, no
-// pedal input. Only call it a failure when the car was actually moving.
+// pedal input. Only call it a failure when the car was actually moving — but
+// even a parked clip's CLOCK advances with the playhead, so a stuck clock is
+// the tell that distinguishes "parked" from "dashboard frozen at sample 1".
 const varies = distinct('speed') > 1 || distinct('str') > 1;
 const parked = rows.every((r) => r.speed === '0' && r.gear === 'P');
 const blank = rows.every((r) => r.speed === '--');
+const timeValues = rows.map((r) => r.time).filter((v) => v != null);
+const clockStuck = timeValues.length > 1 && new Set(timeValues).size === 1;
 console.log(
   `  VERDICT: ${
     blank
@@ -81,7 +92,9 @@ console.log(
       : varies
         ? 'telemetry tracks the playhead ✅'
         : parked
-          ? 'constant, but the car is parked (gear P, 0 km/h) — expected ✅'
+          ? clockStuck
+            ? 'constant P/0, but the dashboard clock is frozen — not tracking ❌'
+            : 'constant, but the car is parked (gear P, 0 km/h) — expected ✅'
           : 'moving footage with frozen values ❌'
   }`,
 );

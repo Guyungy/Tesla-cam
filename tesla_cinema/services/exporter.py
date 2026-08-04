@@ -220,7 +220,7 @@ def _build_telemetry_drawtext(frames: list[StrictTelemetryFrame], video_height: 
             f"drawtext=text='{escape_text(frame.gear)}':enable='{enable}':font='Segoe UI':fontsize=20:fontcolor=white:x=24:y=12"
         )
         filters.append(
-            f"drawtext=text='{escape_text(frame.timestamp_text)}':enable='{enable}':font='Segoe UI':fontsize=26:fontcolor=white:x=70:y={video_height + 24}"
+            f"drawtext=text='{escape_text(frame.timestamp_text)}':enable='{enable}':font='Segoe UI':fontsize=26:fontcolor=white:x=70:y={video_height + 30}"
         )
         if frame.ap_status and frame.ap_status != "UNKNOWN":
             filters.append(
@@ -262,7 +262,10 @@ def run_strict_export(request: StrictExportRequest, output_path: Path) -> None:
             "+faststart",
             str(output_path),
         ]
-        completed = subprocess.run(command, capture_output=True, text=True)
+        try:
+            completed = subprocess.run(command, capture_output=True, text=True, timeout=3600)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError("FFmpeg export timed out (no completion after 60 minutes)") from exc
         if completed.returncode != 0:
             raise RuntimeError(completed.stderr.strip() or "FFmpeg export failed")
     finally:
@@ -291,6 +294,11 @@ def build_filter_graph(request: StrictExportRequest, icon_path: Path) -> tuple[s
             segment_labels.append(output_label)
             input_index += 1
         final_label = f"[{cam}_final]"
+        if not segment_labels:
+            raise RuntimeError(
+                f"No source segments for camera {cam} — the export range is empty "
+                "(trim in/out collapsed to nothing, or the clip has no recognized video)."
+            )
         filter_parts.append(f"{''.join(segment_labels)}concat=n={len(segment_labels)}:v=1:a=0{final_label}" if len(segment_labels) > 1 else f"{segment_labels[0]}null{final_label}")
         final_labels[cam] = final_label
 

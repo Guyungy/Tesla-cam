@@ -19,6 +19,17 @@ contextBridge.exposeInMainWorld('electronAPI', {
   trashFiles: (paths: string[], clipName: string) =>
     ipcRenderer.invoke('trash-files', { paths, clipName }),
 
+  // Auto-detect / auto-import a connected TeslaCam drive
+  detectTeslacamDrives: () => ipcRenderer.invoke('teslacam:detect'),
+  listTeslacamFiles: (root: string) =>
+    ipcRenderer.invoke('teslacam:list', root),
+  onTeslacamChanged: (callback: (roots: string[]) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, roots: string[]) =>
+      callback(roots);
+    ipcRenderer.on('teslacam:changed', listener);
+    return () => ipcRenderer.removeListener('teslacam:changed', listener);
+  },
+
   // Fast compose export (source files → FFmpeg filter_complex)
   exportCompose: (payload: ComposeExportRequest) =>
     ipcRenderer.invoke('export-compose', payload),

@@ -21,12 +21,27 @@ class SettingsStore:
         self._settings = QSettings("TeslaCinema", "TeslaCinema")
 
     def load(self) -> AppSettings:
+        raw_view = self._settings.value("default_view", "grid4", str)
+        # A stale / hand-edited registry value would flow into _visible_cams()
+        # and KeyError on first playback — validate against the real set.
+        valid_views = {
+            "grid6",
+            "grid4",
+            "grid4old",
+            "front",
+            "back",
+            "left",
+            "right",
+            "left_pillar",
+            "right_pillar",
+        }
+        default_view = raw_view if raw_view in valid_views else "grid4"
         return AppSettings(
             show_time=self._settings.value("show_time", True, bool),
             show_location=self._settings.value("show_location", True, bool),
             show_drive_data=self._settings.value("show_drive_data", True, bool),
             language=self._settings.value("language", "zh-CN", str),
-            default_view=self._settings.value("default_view", "grid4", str),
+            default_view=default_view,
         )
 
     def save(self, value: AppSettings) -> None:

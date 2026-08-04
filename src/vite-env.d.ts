@@ -31,6 +31,19 @@ declare global {
         permanent?: boolean;
       }>;
 
+      // Auto-detect / auto-import a connected TeslaCam drive
+      detectTeslacamDrives: () => Promise<{ root: string; label: string }[]>;
+      listTeslacamFiles: (root: string) => Promise<
+        {
+          name: string;
+          size: number;
+          relPath: string;
+          absPath: string;
+          mime: string;
+        }[]
+      >;
+      onTeslacamChanged: (callback: (roots: string[]) => void) => () => void;
+
       // Fast compose export
       exportCompose: (
         payload: ComposeExportRequest,

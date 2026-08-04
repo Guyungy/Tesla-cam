@@ -1,8 +1,12 @@
+import 'dayjs/locale/zh-cn';
+
+import dayjs from 'dayjs';
 import {
   createContext,
   type PropsWithChildren,
   useCallback,
   useContext,
+  useEffect,
   useState,
 } from 'react';
 
@@ -32,6 +36,13 @@ function getInitialLocale(): Locale {
 export function I18nProvider({ children }: PropsWithChildren) {
   const [locale, setLocaleState] = useState<Locale>(getInitialLocale);
 
+  // dayjs formats MMM/ddd names from its own locale; keep it in sync with the
+  // UI language, or English timestamps render Chinese month/weekday names
+  // (plugins/dayjs.ts pins 'zh-cn' globally for the Chinese format).
+  useEffect(() => {
+    dayjs.locale(locale === 'zh-CN' ? 'zh-cn' : 'en');
+  }, [locale]);
+
   const setLocale = useCallback((newLocale: Locale) => {
     setLocaleState(newLocale);
     try {
@@ -49,7 +60,10 @@ export function I18nProvider({ children }: PropsWithChildren) {
         key;
       if (params) {
         for (const [k, v] of Object.entries(params)) {
-          text = text.replace(`{${k}}`, String(v));
+          // Replacer function (not a replacement string): a value containing
+          // $& / $' / `$` / $n would otherwise be interpreted as special
+          // replacement patterns and corrupt the message.
+          text = text.replace(`{${k}}`, () => String(v));
         }
       }
       return text;

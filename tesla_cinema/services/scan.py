@@ -124,6 +124,11 @@ def probe_duration(path: Path) -> float:
                 elif size == 0:
                     size = file_size - pos
                 if box_type == b"moov":
+                    # The f.read(16) above advanced the cursor to pos+16, but a
+                    # standard (8-byte-header) moov body starts at pos+8 — reading
+                    # from the cursor used to skip mvhd's header and every clip
+                    # silently fell back to 60.0s. Reposition to the box payload.
+                    f.seek(pos + h)
                     moov_data = f.read(min(size - h, 131072))
                     dur = _mvhd_duration(moov_data)
                     if dur is not None:

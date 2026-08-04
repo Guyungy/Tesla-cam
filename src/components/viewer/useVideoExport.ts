@@ -16,6 +16,7 @@ import {
   parseTime,
   resolveOverlayBarLayout,
   selectSegmentsInRange,
+  sourcePathFor,
 } from '../../utils';
 import type { ExportSettings } from '../useExportSettings';
 
@@ -135,13 +136,7 @@ export function useVideoExport({
     // Compose reads source files from disk directly, so EVERY video must
     // resolve to a real path — otherwise fall back to the canvas pipeline
     // instead of silently exporting black cells for unresolvable cameras.
-    return clip.videos.every((f) => {
-      try {
-        return !!window.electronAPI?.getPathForFile(f);
-      } catch {
-        return false;
-      }
-    });
+    return clip.videos.every((f) => !!sourcePathFor(f));
   }, [clip.videos]);
 
   const maxExportSeconds = canUseComposeExport
@@ -279,12 +274,8 @@ export function useVideoExport({
         if (!wanted.has(segName)) continue;
         const cam = resolveCam(file.name);
         if (!cam) continue;
-        try {
-          const p = window.electronAPI?.getPathForFile(file);
-          if (p) pathBySegCam.set(`${segName}|${cam}`, p);
-        } catch {
-          /* unresolvable path — cell becomes a black placeholder */
-        }
+        const p = sourcePathFor(file);
+        if (p) pathBySegCam.set(`${segName}|${cam}`, p);
       }
 
       return inRange.map((seg) => {

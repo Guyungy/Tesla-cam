@@ -81,6 +81,9 @@ function makeRequest(
       locationText: "O'Brien St, 100% Xi'an 深圳测试路",
       baseTimestampLabel: '2026-07-26 18:00:00',
       baseTimestampEpoch: 1785060000,
+      // Without this the "brand line" assertion below samples an empty stretch
+      // of bar — the brand drawtext only renders when brandText is set.
+      brandText: 'TESLA CINEMA',
       driveWindows: [
         { start: 0, end: 1, text: '45 km/h  D  AP' },
         { start: 1, end: 2, text: '0 km/h  P  OFF' },
@@ -91,8 +94,21 @@ function makeRequest(
   };
 }
 
-/** Average luma of a cropped region at a given time (16 ≈ pure black). */
-function regionLuma(file: string, crop: string, at: number): number {
+/**
+ * signalstats metric of a cropped region at a given time.
+ * - YAVG: average luma — used for "nothing spilled out of the bar" checks.
+ * - YMAX: brightest pixel — the right signal for "text actually rendered":
+ *   white/green glyphs hit 130–240, while the dark 0x111111 bar sits at ~31,
+ *   so YMAX cleanly separates text from a blank overlay (YAVG alone cannot —
+ *   the bar's 31 exceeds the old 18 threshold and text regions average only
+ *   44–58 over a mostly-background crop).
+ */
+function regionLuma(
+  file: string,
+  crop: string,
+  at: number,
+  metric: 'YAVG' | 'YMAX' = 'YAVG',
+): number {
   const r = spawnSync(
     ffmpeg,
     [
@@ -113,7 +129,9 @@ function regionLuma(file: string, crop: string, at: number): number {
     ],
     { encoding: 'utf8' },
   );
-  const m = (r.stdout || '').match(/signalstats\.YAVG=([\d.]+)/);
+  const m = (r.stdout || '').match(
+    new RegExp(`signalstats\\.${metric}=([\\d.]+)`),
+  );
   expect(m, `signalstats output for crop ${crop}`).toBeTruthy();
   return Number(m![1]);
 }
@@ -175,6 +193,41 @@ test('throws when no source files overlap the export range', () => {
   ).toThrow();
 });
 
+test('a camera missing in a middle segment is black-filled, not truncated', () => {
+  // `back` exists only in the first of two segments. Without a gap fill its
+  // concat would end at 4s, and since xstack stops at the shortest input the
+  // whole export would silently truncate to half the requested window.
+  const out = path.join(tmpRoot, 'gap.mp4');
+  const prepared = prepareComposeExport(
+    makeRequest('grid4', {
+      startSeconds: 0,
+      durationSeconds: 8,
+      segments: [
+        { name: 's0', startSeconds: 0, duration: 4, paths: { front, back } },
+        { name: 's1', startSeconds: 4, duration: 4, paths: { front } },
+      ],
+    }),
+    out,
+  );
+  const fc = graphOf(prepared);
+  // A black fill is generated for the missing second half of `back`.
+  expect(fc).toMatch(/\[gap\d+_[^\]]+\]/);
+  // And the encode is the full 8s, not the 4s the missing camera would impose.
+  const r = spawnSync(ffmpeg, prepared.args, {
+    encoding: 'utf8',
+    maxBuffer: 1 << 24,
+  });
+  expect(r.status, (r.stderr || '').slice(-800)).toBe(0);
+  const dur = spawnSync(ffmpeg, ['-i', out, '-f', 'null', '-'], {
+    encoding: 'utf8',
+  });
+  const m = (dur.stderr || '').match(/Duration: (\d+):(\d+):([\d.]+)/);
+  const seconds = m ? +m[1] * 3600 + +m[2] * 60 + +m[3] : 0;
+  expect(seconds).toBeGreaterThan(7);
+  if (prepared.tmpDir)
+    fs.rmSync(prepared.tmpDir, { recursive: true, force: true });
+});
+
 // ── Full FFmpeg smoke per layout ──
 
 /**
@@ -231,12 +284,14 @@ for (const viewType of ['grid6', 'grid4', 'grid4old', 'front'] as const) {
     const brandY = barY + L.padding;
     const titleY = brandY + L.brandSize + L.gap;
     // Brand line, then the timestamp beneath it — both inside the bar.
+    // YMAX > 100 distinguishes rendered glyphs (white ≈ 230) from the dark
+    // 0x111111 bar (YMAX ≈ 31); the old YAVG > 18 passed on empty bar.
     expect(
-      regionLuma(out, `300:${L.brandSize}:${L.leftTextX}:${brandY}`, 1),
-    ).toBeGreaterThan(18);
+      regionLuma(out, `300:${L.brandSize}:${L.leftTextX}:${brandY}`, 1, 'YMAX'),
+    ).toBeGreaterThan(100);
     expect(
-      regionLuma(out, `700:${L.titleSize}:${L.leftTextX}:${titleY}`, 1),
-    ).toBeGreaterThan(18);
+      regionLuma(out, `700:${L.titleSize}:${L.leftTextX}:${titleY}`, 1, 'YMAX'),
+    ).toBeGreaterThan(100);
     // Location is right-aligned (apostrophe / % / CJK text)
     const locBand = 400;
     expect(
@@ -244,8 +299,9 @@ for (const viewType of ['grid6', 'grid4', 'grid4old', 'front'] as const) {
         out,
         `${locBand}:${L.subSize}:${L.width - locBand - L.hPad}:${brandY}`,
         1,
+        'YMAX',
       ),
-    ).toBeGreaterThan(18);
+    ).toBeGreaterThan(100);
     // Nothing may spill out of the bar onto the video above it
     expect(regionLuma(out, `${L.width}:8:0:${barY - 10}`, 1)).toBeLessThan(200);
 
@@ -270,11 +326,11 @@ test('drive window text switches over time', () => {
   // Drive text is right-aligned on the bar's lower row
   const y = L.videoHeight + L.barHeight - L.subSize - L.padding;
   const crop = `420:${L.subSize}:${L.width - 420 - L.hPad}:${y}`;
-  const early = regionLuma(out, crop, 0.5);
-  const late = regionLuma(out, crop, 1.5);
-  // Both windows have text; both regions must be non-blank
-  expect(early).toBeGreaterThan(18);
-  expect(late).toBeGreaterThan(18);
+  const early = regionLuma(out, crop, 0.5, 'YMAX');
+  const late = regionLuma(out, crop, 1.5, 'YMAX');
+  // Both windows have text (green glyphs ≈ 138); the bare bar is ~31
+  expect(early).toBeGreaterThan(100);
+  expect(late).toBeGreaterThan(100);
   if (prepared.tmpDir)
     fs.rmSync(prepared.tmpDir, { recursive: true, force: true });
 });

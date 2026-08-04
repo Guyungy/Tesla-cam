@@ -14,4 +14,5 @@ export * from './parseTime';
 export * from './probeMp4Duration';
 export * from './readEvent';
 export * from './shareInflight';
+export * from './teslaFile';
 export * from './types';

@@ -16,6 +16,11 @@ export function calcEventSeconds(clip: CamClip, footage: CamFootage) {
 
   const eventTimeStr = parseTime(clip.event.timestamp);
   const eventTime = dayjs(eventTimeStr);
+  // Unparseable timestamp (missing / numeric epoch / malformed) — no event
+  // mark, and do not let an invalid date produce a bogus seek target.
+  if (!eventTime.isValid()) {
+    return;
+  }
 
   let eventSeconds = 0;
   for (let i = footage.segments.length - 1; i >= 0; i--) {

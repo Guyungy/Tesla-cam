@@ -3,7 +3,7 @@ import {
   type ChildProcessWithoutNullStreams,
   spawn,
 } from 'child_process';
-import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, protocol, shell } from 'electron';
 import fs from 'fs';
 import fsPromises from 'fs/promises';
 import { createRequire } from 'module';
@@ -156,6 +156,132 @@ function setupFileLogging() {
   }
 }
 setupFileLogging();
+
+// ── Auto-detect a connected TeslaCam drive ─────────────────────────────
+// Register the teslacam:// scheme so the renderer can range-read files from
+// an auto-imported drive (fetch + <video> streaming). Must be registered
+// before app ready.
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: 'teslacam',
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      stream: true,
+    },
+  },
+]);
+
+const TESLA_CLIP_DIRS = ['RecentClips', 'SavedClips', 'SentryClips'];
+
+/** The import root for a volume: its TeslaCam folder, or the volume itself
+ *  when the TeslaCam layout sits directly at the volume root. */
+function teslaRootFor(volume: string): string | null {
+  const cam = path.join(volume, 'TeslaCam');
+  try {
+    if (fs.statSync(cam).isDirectory()) return cam;
+  } catch {
+    /* no TeslaCam subfolder */
+  }
+  try {
+    if (
+      TESLA_CLIP_DIRS.some((n) =>
+        fs.statSync(path.join(volume, n)).isDirectory(),
+      )
+    ) {
+      return volume;
+    }
+  } catch {
+    /* no clip dirs at root */
+  }
+  return null;
+}
+
+/** Enumerate volumes that hold a TeslaCam layout (removable USB drives on
+ *  Windows via drive letters, /Volumes on macOS). */
+function detectTeslacams(): string[] {
+  const roots: string[] = [];
+  if (process.platform === 'win32') {
+    for (let code = 65; code <= 90; code++) {
+      const volume = `${String.fromCharCode(code)}:\\`;
+      try {
+        if (fs.statSync(volume).isDirectory()) {
+          const root = teslaRootFor(volume);
+          if (root) roots.push(root);
+        }
+      } catch {
+        /* drive letter not present / not accessible */
+      }
+    }
+  } else {
+    try {
+      for (const name of fs.readdirSync('/Volumes')) {
+        const volume = path.join('/Volumes', name);
+        const root = teslaRootFor(volume);
+        if (root) roots.push(root);
+      }
+    } catch {
+      /* no /Volumes (non-macOS) */
+    }
+  }
+  return [...new Set(roots)];
+}
+
+function mimeForPath(p: string): string {
+  const ext = path.extname(p).toLowerCase();
+  if (ext === '.mp4') return 'video/mp4';
+  if (ext === '.png') return 'image/png';
+  if (ext === '.json') return 'application/json';
+  if (ext === '.jpg' || ext === '.jpeg') return 'image/jpeg';
+  return 'application/octet-stream';
+}
+
+/** Walk a tesla root and return its files relative to the root. */
+function listTeslacamFiles(root: string): {
+  name: string;
+  size: number;
+  relPath: string;
+  absPath: string;
+  mime: string;
+}[] {
+  const out: {
+    name: string;
+    size: number;
+    relPath: string;
+    absPath: string;
+    mime: string;
+  }[] = [];
+  const walk = (dir: string) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      const abs = path.join(dir, e.name);
+      try {
+        if (e.isDirectory()) {
+          walk(abs);
+        } else if (e.isFile()) {
+          const stat = fs.statSync(abs);
+          out.push({
+            name: e.name,
+            size: stat.size,
+            relPath: path.relative(root, abs),
+            absPath: abs,
+            mime: mimeForPath(abs),
+          });
+        }
+      } catch {
+        /* unreadable entry — skip */
+      }
+    }
+  };
+  walk(root);
+  return out;
+}
 
 // Remote debugging: always on in development; in packaged builds only when
 // explicitly requested via env var (used by automated packaged-app checks).
@@ -357,6 +483,93 @@ const createWindow = () => {
 app.on('ready', () => {
   createWindow();
 
+  // ── teslacam:// protocol: range-read files from an auto-imported drive ──
+  // URL form: teslacam://local/<encodeURIComponent(absolutePath)>. The media
+  // element and the renderer's fetch both request byte ranges; the handler
+  // honors Range and returns 206 so multi-GB footage streams without being
+  // loaded into memory.
+  protocol.handle('teslacam', async (request) => {
+    try {
+      const url = new URL(request.url);
+      const filePath = decodeURIComponent(url.pathname.replace(/^\/+/, ''));
+      // Only serve files inside a currently-detected tesla root.
+      const roots = detectTeslacams();
+      if (
+        !roots.some((r) => filePath === r || filePath.startsWith(r + path.sep))
+      ) {
+        return new Response('Not a TeslaCam path', { status: 404 });
+      }
+      const stat = await fsPromises.stat(filePath);
+      if (!stat.isFile()) return new Response('Not a file', { status: 404 });
+
+      const size = stat.size;
+      const rangeHeader = request.headers.get('range');
+      let start = 0;
+      let end = size - 1;
+      let status = 200;
+      const m = rangeHeader ? /^bytes=(\d*)-(\d*)$/.exec(rangeHeader) : null;
+      if (m) {
+        if (m[1] === '' && m[2] !== '') {
+          start = Math.max(0, size - Number(m[2])); // suffix range bytes=-N
+        } else {
+          if (m[1] !== '') start = Number(m[1]);
+          if (m[2] !== '') end = Number(m[2]);
+        }
+        status = 206;
+      }
+      if (start >= size || start > end) {
+        return new Response(null, {
+          status: 416,
+          headers: { 'Content-Range': `bytes */${size}` },
+        });
+      }
+      end = Math.min(end, size - 1);
+      const headers: Record<string, string> = {
+        'Content-Type': mimeForPath(filePath),
+        'Accept-Ranges': 'bytes',
+        'Content-Length': String(end - start + 1),
+      };
+      if (status === 206) {
+        headers['Content-Range'] = `bytes ${start}-${end}/${size}`;
+      }
+      const stream = fs.createReadStream(filePath, { start, end });
+      return new Response(stream as unknown as BodyInit, { status, headers });
+    } catch {
+      return new Response('Not found', { status: 404 });
+    }
+  });
+
+  // IPC: detect auto-importable drives and list one root's files.
+  ipcMain.handle('teslacam:detect', () =>
+    detectTeslacams().map((root) => ({
+      root,
+      label: path.basename(root) || root,
+    })),
+  );
+  ipcMain.handle('teslacam:list', (_event, root: string) => {
+    if (typeof root !== 'string' || !detectTeslacams().includes(root)) {
+      return [];
+    }
+    return listTeslacamFiles(root);
+  });
+
+  // Poll for drive insertion/removal and push the current roots to the
+  // renderer so a drive plugged in while the app is open can auto-import.
+  let lastRoots = new Set(detectTeslacams());
+  setInterval(() => {
+    const current = new Set(detectTeslacams());
+    const changed =
+      current.size !== lastRoots.size ||
+      [...current].some((r) => !lastRoots.has(r));
+    if (!changed) return;
+    lastRoots = current;
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) {
+        win.webContents.send('teslacam:changed', [...current]);
+      }
+    }
+  }, 5000);
+
   // ── Window Controls ──
   ipcMain.on('window-minimize', (event) => {
     BrowserWindow.fromWebContents(event.sender)?.minimize();
@@ -464,11 +677,18 @@ app.on('ready', () => {
       const errors: string[] = [];
       for (const filePath of uniquePaths) {
         try {
+          // Only ever delete regular files. A path that is missing or resolves
+          // to a directory is skipped — without this, fs.rm could recursively
+          // erase an entire directory tree if a bad path ever reached here.
+          const stat = await fsPromises.stat(filePath);
+          if (!stat.isFile()) {
+            errors.push(`${path.basename(filePath)}: not a file`);
+            continue;
+          }
           if (recycleBin) {
-            await fsPromises.access(filePath);
             await shell.trashItem(filePath);
           } else {
-            await fsPromises.rm(filePath, { recursive: true, force: true });
+            await fsPromises.rm(filePath, { force: true });
           }
           removed++;
         } catch (error) {
@@ -872,7 +1092,22 @@ app.on('ready', () => {
           `[Export] Finalizing ${session.frameCount} streamed frames with FFmpeg...`,
         );
         session.process.stdin.end();
-        await session.completion;
+        // Guard against a hung FFmpeg process — a stalled encode used to keep
+        // the export "finalizing" forever with no way to recover.
+        let finalizeTimeout: NodeJS.Timeout | undefined;
+        try {
+          await Promise.race([
+            session.completion,
+            new Promise<never>((_, reject) => {
+              finalizeTimeout = setTimeout(
+                () => reject(new Error('FFmpeg timed out during finalization')),
+                120000,
+              );
+            }),
+          ]);
+        } finally {
+          clearTimeout(finalizeTimeout);
+        }
 
         const stat = await fsPromises.stat(session.outputPath);
         console.log(`[Export] Output file: ${stat.size} bytes`);

@@ -3,6 +3,8 @@
  * Avoids creating <video> elements (much faster for bulk clip loading).
  */
 
+import type { FileLike } from './types';
+
 function readU32(view: DataView, offset: number): number {
   return view.getUint32(offset, false);
 }
@@ -61,7 +63,9 @@ function mvhdDuration(moov: ArrayBuffer): number | null {
 /**
  * Walk top-level boxes using progressive File.slice reads (does not load whole file).
  */
-export async function probeMp4DurationFromFile(file: File): Promise<number> {
+export async function probeMp4DurationFromFile(
+  file: FileLike,
+): Promise<number> {
   try {
     const fileSize = file.size;
     let pos = 0;

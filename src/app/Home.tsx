@@ -33,22 +33,37 @@ export function Home({ items, lastFolder, onOpenFolder, onDeleteClip }: Props) {
     total: number;
   }>();
   const [toastMsg, setToastMsg] = useState<string | null>(null);
+  // Stable identity — an inline closure would re-arm Toast's timer on every
+  // Home render, so a toast set during playback would never auto-dismiss.
+  const closeToast = useCallback(() => setToastMsg(null), []);
 
   const waitForUiRelease = () =>
     new Promise<void>((resolve) => {
       requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
     });
 
+  // Monotonic token so a slow genFootage can't overwrite a newer clip's
+  // footage after the user has already switched away (rapid clip navigation
+  // used to leave clip=B paired with footage=A).
+  const loadTokenRef = useRef(0);
+
   const loadClip = async (item: CamClip) => {
     if (item === clip) return;
+    const token = ++loadTokenRef.current;
     setClip(item);
     revokeFootage(footage);
     setFootage(undefined);
     setLoadProgress({ current: 0, total: item.videos.length });
 
     const res = await genFootage(item.videos, (current, total) => {
-      setLoadProgress({ current, total });
+      if (token === loadTokenRef.current) setLoadProgress({ current, total });
     });
+    if (token !== loadTokenRef.current) {
+      // A newer loadClip superseded this one — discard the stale footage and
+      // its object URLs instead of letting it overwrite the current clip.
+      revokeFootage(res);
+      return;
+    }
     setLoadProgress(undefined);
     setFootage(res);
   };
@@ -157,7 +172,7 @@ export function Home({ items, lastFolder, onOpenFolder, onDeleteClip }: Props) {
 
   return (
     <div className="bg-surface-base flex h-screen w-screen flex-col overflow-hidden text-gray-200">
-      <Toast message={toastMsg} onClose={() => setToastMsg(null)} />
+      <Toast message={toastMsg} onClose={closeToast} />
       <TitleBar />
       <div className="flex flex-1 overflow-hidden">
         <Sidebar
@@ -172,18 +187,26 @@ export function Home({ items, lastFolder, onOpenFolder, onDeleteClip }: Props) {
 
           {clip ? (
             footage ? (
-              <div className="flex h-full min-h-0 w-full flex-col">
-                <div className="animate-fade-in flex min-h-0 flex-1 flex-col justify-center p-4 delay-100">
-                  <Viewer
-                    key={clip.name}
-                    clip={clip}
-                    footage={footage}
-                    onFootageUpdate={setFootage}
-                    onDelete={handleDeleteClip}
-                    onClipEnded={handleClipEnded}
-                  />
+              footage.segments.length === 0 ? (
+                <div className="flex flex-1 items-center justify-center">
+                  <div className="flex flex-col items-center gap-2 text-sm text-neutral-500">
+                    <span>{t('home.noRecognizedVideos')}</span>
+                  </div>
                 </div>
-              </div>
+              ) : (
+                <div className="flex h-full min-h-0 w-full flex-col">
+                  <div className="animate-fade-in flex min-h-0 flex-1 flex-col justify-center p-4 delay-100">
+                    <Viewer
+                      key={clip.name}
+                      clip={clip}
+                      footage={footage}
+                      onFootageUpdate={setFootage}
+                      onDelete={handleDeleteClip}
+                      onClipEnded={handleClipEnded}
+                    />
+                  </div>
+                </div>
+              )
             ) : (
               <div className="flex flex-1 items-center justify-center">
                 <div className="flex flex-col items-center gap-4">

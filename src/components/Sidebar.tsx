@@ -227,9 +227,9 @@ export function Sidebar({ items, activeClip, onSelect, onOpenFolder }: Props) {
                 </span>
               </div>
               <div className="flex flex-col gap-1">
-                {group.clips.map((item, i) => (
+                {group.clips.map((item) => (
                   <Clip
-                    key={`${group.label}-${i}`}
+                    key={item.name}
                     item={item}
                     active={item.name === activeClip?.name}
                     onClick={() => onSelect(item)}

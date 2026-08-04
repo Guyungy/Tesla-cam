@@ -80,6 +80,7 @@ export const locales = {
     'home.loading': '加载中',
     'home.loadingProgress': '正在加载素材 ({current}/{total})',
     'home.selectClip': '选择一个片段开始',
+    'home.noRecognizedVideos': '未识别到 Tesla 格式的视频文件',
 
     // Start page
     'start.title': '特斯拉行车记录仪查看器',
@@ -93,6 +94,10 @@ export const locales = {
 
     // Drag & Drop
     'drop.hint': '拖放 TeslaCam 文件夹到此处',
+
+    // Auto-imported drive
+    'drive.detected': '检测到行车记录仪：{label}',
+    'drive.reimport': '点击重新导入',
 
     // Settings
     'settings.title': '设置',
@@ -207,6 +212,7 @@ export const locales = {
     'home.loading': 'Loading Footage',
     'home.loadingProgress': 'Loading footage ({current}/{total})',
     'home.selectClip': 'Select a Clip to Begin',
+    'home.noRecognizedVideos': 'No TeslaCam video files recognized',
 
     // Start page
     'start.title': 'Tesla Dashcam Viewer',
@@ -221,6 +227,10 @@ export const locales = {
 
     // Drag & Drop
     'drop.hint': 'Drop TeslaCam folder here',
+
+    // Auto-imported drive
+    'drive.detected': 'TeslaCam drive detected: {label}',
+    'drive.reimport': 'Click to re-import',
 
     // Settings
     'settings.title': 'Settings',

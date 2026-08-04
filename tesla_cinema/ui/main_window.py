@@ -296,7 +296,8 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("Tesla Cinema")
         self.resize(1600, 960)
 
-        self.settings = SettingsStore().load()
+        self.settings_store = SettingsStore()
+        self.settings = self.settings_store.load()
         self.current_view: ViewType = self.settings.default_view
         self.clips: list[CamClip] = []
         self.current_clip: CamClip | None = None
@@ -497,6 +498,10 @@ class MainWindow(QMainWindow):
         if view == self.current_view:
             return
         self.current_view = view
+        # Persist the choice — previously save() was never called, so the
+        # selected layout was forgotten on restart.
+        self.settings.default_view = view
+        self.settings_store.save(self.settings)
         self._grid_built_for_view = None
         if self.current_footage:
             self._load_segment()
@@ -579,7 +584,10 @@ class MainWindow(QMainWindow):
             return
         segment = self.current_footage.segments[self.current_segment_index]
         global_ms = int(segment.start_seconds * 1000) + self._master_player().position() + delta_ms
-        global_ms = max(0, min(global_ms, int(self.current_footage.duration * 1000)))
+        # Clamp just short of the exact end: at exactly `duration` no segment
+        # satisfies the strict `<` search below and the seek lands on the last
+        # frame instead of the final segment's normal end.
+        global_ms = max(0, min(global_ms, int(self.current_footage.duration * 1000) - 1))
         next_index = len(self.current_footage.segments) - 1
         for index, seg in enumerate(self.current_footage.segments):
             if global_ms < int((seg.start_seconds + seg.duration) * 1000):
@@ -596,7 +604,11 @@ class MainWindow(QMainWindow):
     def _seek_slider(self) -> None:
         if not self.current_footage:
             return
-        global_ms = self.timeline.value()
+        # Same exact-end clamp as _jump, so the strict segment search matches.
+        global_ms = min(
+            self.timeline.value(),
+            int(self.current_footage.duration * 1000) - 1,
+        )
         next_index = len(self.current_footage.segments) - 1
         for index, segment in enumerate(self.current_footage.segments):
             if global_ms < int((segment.start_seconds + segment.duration) * 1000):

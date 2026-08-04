@@ -1,12 +1,34 @@
 export type ClipType = 'recent' | 'saved' | 'sentry';
 
+/**
+ * The minimal file surface the pipeline needs. Real `File` objects (from the
+ * folder picker / drag-drop) satisfy it structurally; `TeslaFile` implements
+ * it for auto-imported paths backed by the `teslacam://` protocol, so the SEI
+ * parser, duration probe and clip scan work identically for both.
+ */
+export type FileLike = {
+  name: string;
+  size: number;
+  type: string;
+  webkitRelativePath?: string;
+  /** Byte-range read (the SEI parser / duration probe use these only). */
+  slice: (
+    start?: number,
+    end?: number,
+  ) => {
+    arrayBuffer: () => Promise<ArrayBuffer>;
+  };
+  arrayBuffer: () => Promise<ArrayBuffer>;
+  text: () => Promise<string>;
+};
+
 export type CamClip = {
   name: string;
   type?: ClipType;
   saveType?: 'aeb' | 'manual';
-  thumb?: File;
+  thumb?: FileLike;
   event?: CamClipEvent;
-  videos: File[];
+  videos: FileLike[];
   sourcePaths?: string[];
 };
 

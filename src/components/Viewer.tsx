@@ -376,6 +376,20 @@ export function Viewer({
     [setAppSettings],
   );
 
+  // ── Re-sync after a layout switch ──
+  // Cameras moving between the visible grid and the hidden container are
+  // remounted (different parents → fresh <video> at currentTime 0), which
+  // desynchronizes the multi-camera grid. Re-seek the playhead so the new
+  // elements come back in sync — the seekTask effect applies the target to
+  // not-yet-loaded videos once their metadata arrives.
+  const prevViewTypeRef = useRef(viewType);
+  useEffect(() => {
+    if (prevViewTypeRef.current === viewType) return;
+    prevViewTypeRef.current = viewType;
+    if (footage.segments.length > 0) seek(clipPlayedSeconds);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [viewType]);
+
   // Determine which cameras are visible in current layout
   const visibleCams: CamName[] = useMemo(() => {
     switch (viewType) {
@@ -414,6 +428,9 @@ export function Viewer({
 
   // ── UI feedback state (export state itself lives in useVideoExport) ──
   const [toastMsg, setToastMsg] = useState<string | null>(null);
+  // Stable identity so Toast's timer isn't re-armed by every Viewer render
+  // (~8×/s during playback) — an inline closure kept toasts on screen forever.
+  const closeToast = useCallback(() => setToastMsg(null), []);
   const [deleting, setDeleting] = useState(false);
 
   // ── drawFrame (supports all layouts) ──
@@ -1016,7 +1033,7 @@ export function Viewer({
 
   return (
     <div className="animate-fade-in relative flex h-full min-h-0 flex-col gap-3">
-      <Toast message={toastMsg} onClose={() => setToastMsg(null)} />
+      <Toast message={toastMsg} onClose={closeToast} />
       <ExportModal
         open={exporting}
         progress={exportProgress}

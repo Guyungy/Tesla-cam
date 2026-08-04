@@ -1,6 +1,8 @@
 // 2025-01-01_20-00-00
 export function parseTime(text?: string): string {
-  if (!text) {
+  // Guard against non-string callers (e.g. an event.json whose `timestamp`
+  // is a numeric epoch) — a TypeError here would crash the whole Viewer.
+  if (!text || typeof text !== 'string') {
     return '';
   }
 

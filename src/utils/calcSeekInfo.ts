@@ -5,6 +5,11 @@ export function calcSeekInfo(
   footage: CamFootage,
   seconds: number,
 ): SeekInfo | null {
+  if (footage.segments.length === 0) {
+    // No recognized segments (e.g. files that don't match Tesla naming) —
+    // there is nowhere to seek; callers must handle null.
+    return null;
+  }
   if (seconds <= 0) {
     return { index: 0, seconds: 0 };
   }

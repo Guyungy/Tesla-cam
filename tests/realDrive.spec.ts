@@ -80,7 +80,7 @@ function listDirs(p: string): string[] {
   }
 }
 
-/** Cheap check for a Tesla SEI NAL (type 6) in the first MB of mdat. */
+/** Cheap check for a Tesla SEI NAL (type 6, payload 5) in the first MB of mdat. */
 function carriesSei(file: string): boolean {
   const size = fs.statSync(file).size;
   const fd = fs.openSync(file, 'r');
@@ -115,7 +115,10 @@ function carriesSei(file: string): boolean {
       const n = buf.readUInt32BE(c);
       c += 4;
       if (n < 1 || c + n > buf.length) break;
-      if ((buf[c] & 0x1f) === 6) return true;
+      // Match the real parser (parseMdatNals): only user-data-unregistered SEI
+      // (payload type 5) carries telemetry — checking nal type 6 alone would
+      // select HDR/pic-timing SEI that extracts to zero messages.
+      if ((buf[c] & 0x1f) === 6 && buf[c + 1] === 5) return true;
       c += n;
     }
     return false;
@@ -162,7 +165,14 @@ test.describe('real TeslaCam drive', () => {
     // Only folders that actually contain video become clips.
     expect(byType('saved').length).toBeLessThanOrEqual(savedDirs.length);
     expect(byType('sentry').length).toBeLessThanOrEqual(sentryDirs.length);
-    if (hasRecent) expect(byType('recent').length).toBe(1);
+    if (hasRecent) {
+      const recentHasMp4 = fs
+        .readdirSync(path.join(ROOT, 'RecentClips'))
+        .some((n) => n.endsWith('.mp4'));
+      // genClips drops folders with zero videos, so an mp4-less RecentClips
+      // (e.g. only thumb.png) contributes no clip.
+      expect(byType('recent').length).toBe(recentHasMp4 ? 1 : 0);
+    }
 
     for (const clip of clips) {
       expect(clip.videos.length, `${clip.name} has videos`).toBeGreaterThan(0);
@@ -412,11 +422,18 @@ test.describe('real TeslaCam drive', () => {
         expect(density).toBeLessThan(120);
 
         const seqs = msgs.map((m) => m.frameSeqNo);
-        expect(seqs.every((s) => typeof s === 'number')).toBe(true);
-        const seqRegression = seqs.findIndex(
-          (s, i) => i > 0 && s! < seqs[i - 1]!,
+        // proto3 omits zero-valued fields, so a message whose frameSeqNo is 0
+        // decodes to undefined — mirror convertToDataPoints' allHaveSeq
+        // tolerance instead of failing the whole file on a false regression.
+        const allHaveSeqs = seqs.every(
+          (s) => typeof s === 'number' && Number.isFinite(s),
         );
-        expect(seqRegression, 'frameSeqNo must not go backwards').toBe(-1);
+        if (allHaveSeqs) {
+          const seqRegression = seqs.findIndex(
+            (s, i) => i > 0 && (s as number) < (seqs[i - 1] as number),
+          );
+          expect(seqRegression, 'frameSeqNo must not go backwards').toBe(-1);
+        }
 
         const pts = convertToDataPoints(msgs, 0, duration);
         expect(pts).toHaveLength(msgs.length);
@@ -668,7 +685,11 @@ test.describe('real TeslaCam drive', () => {
     expect(Math.abs(dur - durationSeconds)).toBeLessThan(0.3);
 
     // Overlays actually rendered (the historical failure was silent blanks)
-    const luma = (crop: string, at: number) => {
+    const luma = (
+      crop: string,
+      at: number,
+      metric: 'YAVG' | 'YMAX' = 'YAVG',
+    ) => {
       const s = spawnSync(
         ffmpeg,
         [
@@ -689,13 +710,24 @@ test.describe('real TeslaCam drive', () => {
         ],
         { encoding: 'utf8' },
       );
-      const m = (s.stdout || '').match(/signalstats\.YAVG=([\d.]+)/);
+      const m = (s.stdout || '').match(
+        new RegExp(`signalstats\\.${metric}=([\\d.]+)`),
+      );
       expect(m, `signalstats for ${crop}`).toBeTruthy();
       return Number(m![1]);
     };
     const H = prepared.height;
-    expect(luma(`600:24:0:${H - 44}`, 1)).toBeGreaterThan(18); // clock
-    expect(luma(`600:22:0:${H - 22}`, 1)).toBeGreaterThan(18); // location (CJK + %)
+    const gridH = 1080; // grid6 video area
+    const barH = H - gridH;
+    // Overlay text rendered inside the bar. The bar is painted 0x111111 (Y ~31),
+    // so the old YAVG > 18 passed even with every overlay element broken; glyphs
+    // reach 130+ and are the signal that actually proves text is on screen.
+    // Left band covers the clock, right band the location (both right/left as
+    // laid out by defaultBarLayout for this 2880px-wide grid6 canvas).
+    expect(luma(`600:${barH}:140:${gridH}`, 1, 'YMAX')).toBeGreaterThan(100);
+    expect(
+      luma(`600:${barH}:${prepared.width - 630}:${gridH}`, 1, 'YMAX'),
+    ).toBeGreaterThan(100);
 
     // Real video content reached the grid, not just black padding
     expect(luma(`960:540:960:0`, 1)).toBeGreaterThan(18);

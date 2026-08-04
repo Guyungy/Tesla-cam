@@ -1,23 +1,9 @@
-import type { CamClip } from './types';
+import type { CamClip, FileLike } from './types';
 
-export function readEvent(file: File): Promise<CamClip['event']> {
-  return new Promise((resolve) => {
-    const reader = new FileReader();
-
-    reader.onload = () => {
-      const jsonStr = reader.result as string;
-      try {
-        const info = JSON.parse(jsonStr);
-        resolve(info);
-      } catch {
-        resolve(undefined);
-      }
-    };
-
-    reader.onerror = () => {
-      resolve(undefined);
-    };
-
-    reader.readAsText(file);
-  });
+export async function readEvent(file: FileLike): Promise<CamClip['event']> {
+  try {
+    return JSON.parse(await file.text());
+  } catch {
+    return undefined;
+  }
 }
