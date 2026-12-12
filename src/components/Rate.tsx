@@ -8,12 +8,13 @@ export function Rate({ value, onChange }: Props) {
 
   return (
     <select
-      className="cursor-pointer appearance-none rounded-lg bg-neutral-800 px-4 py-2 text-center text-sm hover:bg-neutral-700"
+      aria-label="Playback speed"
+      className="bg-surface-elevated hover:bg-surface-hover h-8 cursor-pointer appearance-none rounded-lg border border-white/[0.08] px-2.5 text-center text-xs font-medium text-neutral-200 tabular-nums transition-colors outline-none focus:border-white/25"
       value={value}
       onChange={(e) => onChange(Number(e.target.value))}
     >
       {rates.map((i) => (
-        <option key={i} value={i}>
+        <option key={i} value={i} className="bg-neutral-900 text-neutral-200">
           {i}x
         </option>
       ))}

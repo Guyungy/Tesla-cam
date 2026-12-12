@@ -1,43 +1,64 @@
+import clsx from 'clsx';
+
 import { useI18n } from '../i18n';
 import type { CamClip } from '../utils';
 
 export function ClipType({ clip }: { clip: CamClip }) {
   const { t } = useI18n();
 
+  const base =
+    'shrink-0 rounded px-1.5 py-0.5 text-[10px] leading-tight font-medium whitespace-nowrap ring-1 ring-inset';
+
   if (clip.saveType === 'manual') {
     return (
-      <div className="rounded bg-green-900/80 px-2 py-0.5 text-xs font-medium">
+      <span
+        className={clsx(
+          base,
+          'bg-emerald-500/15 text-emerald-300 ring-emerald-400/25',
+        )}
+      >
         {t('clipType.manual')}
-      </div>
+      </span>
     );
   }
   if (clip.saveType === 'aeb') {
     return (
-      <div className="rounded bg-rose-900/80 px-2 py-0.5 text-xs font-medium">
+      <span
+        className={clsx(base, 'bg-rose-500/20 text-rose-200 ring-rose-400/35')}
+      >
         {t('clipType.aeb')}
-      </div>
+      </span>
     );
   }
 
   if (clip.type === 'recent') {
     return (
-      <div className="rounded bg-blue-900/80 px-2 py-0.5 text-xs font-medium">
+      <span
+        className={clsx(base, 'bg-sky-500/15 text-sky-300 ring-sky-400/25')}
+      >
         {t('clipType.recent')}
-      </div>
+      </span>
     );
   }
   if (clip.type === 'saved') {
     return (
-      <div className="rounded bg-green-900/80 px-2 py-0.5 text-xs font-medium">
+      <span
+        className={clsx(
+          base,
+          'bg-emerald-500/15 text-emerald-300 ring-emerald-400/25',
+        )}
+      >
         {t('clipType.saved')}
-      </div>
+      </span>
     );
   }
   if (clip.type === 'sentry') {
     return (
-      <div className="rounded bg-red-900/80 px-2 py-0.5 text-xs font-medium">
+      <span
+        className={clsx(base, 'bg-red-500/15 text-red-300 ring-red-400/30')}
+      >
         {t('clipType.sentry')}
-      </div>
+      </span>
     );
   }
 

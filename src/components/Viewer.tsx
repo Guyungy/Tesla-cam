@@ -9,6 +9,12 @@ import {
   useState,
 } from 'react';
 import {
+  IoCameraOutline,
+  IoChevronBack,
+  IoChevronForward,
+  IoDownloadOutline,
+  IoEllipsisHorizontal,
+  IoLocationOutline,
   IoPause,
   IoPlay,
   IoTrashOutline,
@@ -16,18 +22,26 @@ import {
   IoVolumeMute,
   IoWarningOutline,
 } from 'react-icons/io5';
-import { MdPictureInPicture, MdReplay } from 'react-icons/md';
+import {
+  MdPictureInPicture,
+  MdReplay,
+  MdSkipNext,
+  MdSkipPrevious,
+} from 'react-icons/md';
+import { VscClose } from 'react-icons/vsc';
 
 import {
   cameraCells,
   type PlayerSize,
   playerSize,
 } from '../../electron/playerLayout';
+import type { VisionCandidate } from '../../electron/visionTypes';
 import { type TranslationKey, useI18n } from '../i18n';
 import {
   calcEventSeconds,
   calcSeekInfo,
   type CamClip,
+  type CameraZoom,
   type CamFootage,
   type CamName,
   type DeleteResult,
@@ -35,6 +49,8 @@ import {
   EXPORT_MAX_WIDTH,
   formatDuration,
   genAllMapLinks,
+  IDENTITY_ZOOM,
+  parseEventCamera,
   parseTime,
   type PlayerState,
   type SeekInfo,
@@ -42,7 +58,6 @@ import {
 } from '../utils';
 import { Dashboard } from './Dashboard';
 import { ExportModal } from './ExportModal';
-import { IconBtn } from './IconBtn';
 import { Player } from './Player';
 import { Progress } from './Progress';
 import { Rate } from './Rate';
@@ -58,6 +73,16 @@ import {
 } from './viewer/playerGraphics';
 import { useSeiTelemetry } from './viewer/useSeiTelemetry';
 import { useVideoExport } from './viewer/useVideoExport';
+import { type WheelScanSummary, WheelScanTriggerButton } from './WheelScan';
+
+export type ActiveCandidateReview = {
+  candidate: VisionCandidate;
+  index: number;
+  total: number;
+  onPrev: () => void;
+  onNext: () => void;
+  onDismiss: () => void;
+};
 
 type Props = {
   clip: CamClip;
@@ -70,6 +95,11 @@ type Props = {
   /** One-shot review target supplied by the wheel candidate scanner. */
   initialSeekSeconds?: number;
   onExportingChange?: (busy: boolean) => void;
+  /** Wheel scan drawer integration */
+  wheelScanOpen?: boolean;
+  wheelScanSummary?: WheelScanSummary;
+  onToggleWheelScan?: () => void;
+  activeReview?: ActiveCandidateReview;
 };
 
 /** All 6 camera names */
@@ -82,13 +112,12 @@ const ALL_CAMS: CamName[] = [
   'right_pillar',
 ];
 
-/** Extract a human-readable message from an unknown thrown value. */
 function errText(e: unknown): string {
   if (e instanceof Error) return e.message;
   return String(e);
 }
 
-/** Shared camera labels for the stage and exports */
+/** Shared camera labels for the stage, switcher, and exports */
 const CAM_I18N_KEYS: Record<CamName, TranslationKey> = {
   front: 'cam.front',
   back: 'cam.back',
@@ -98,17 +127,19 @@ const CAM_I18N_KEYS: Record<CamName, TranslationKey> = {
   right_pillar: 'cam.right_pillar',
 };
 
-/** Layout definitions for view switcher */
-const LAYOUT_OPTIONS: { id: ViewType; label: string }[] = [
-  { id: 'grid6', label: '6 Grid' },
-  { id: 'grid4', label: '4 Grid' },
-  { id: 'grid4old', label: '4 Classic' },
-  { id: 'front', label: 'Front' },
-  { id: 'back', label: 'Back' },
-  { id: 'left', label: 'Left' },
-  { id: 'right', label: 'Right' },
-  { id: 'left_pillar', label: 'L-Pillar' },
-  { id: 'right_pillar', label: 'R-Pillar' },
+const GRID_LAYOUTS: { id: ViewType; labelKey: TranslationKey }[] = [
+  { id: 'grid6', labelKey: 'layout.grid6' },
+  { id: 'grid4', labelKey: 'layout.grid4' },
+  { id: 'grid4old', labelKey: 'layout.grid4old' },
+];
+
+const SINGLE_CAM_LAYOUTS: CamName[] = [
+  'front',
+  'back',
+  'left',
+  'right',
+  'left_pillar',
+  'right_pillar',
 ];
 
 export function Viewer({
@@ -119,6 +150,10 @@ export function Viewer({
   onClipEnded,
   initialSeekSeconds,
   onExportingChange,
+  wheelScanOpen = false,
+  wheelScanSummary,
+  onToggleWheelScan,
+  activeReview,
 }: Props) {
   const { t } = useI18n();
   const { exportSettings } = useExportSettings();
@@ -148,6 +183,29 @@ export function Viewer({
   );
 
   const players = useMemo(() => Object.values(refMap), [refMap]);
+
+  // ── Forensic Zoom State per Camera ──
+  const [zoomMap, setZoomMap] = useState<Record<CamName, CameraZoom>>(() => ({
+    front: IDENTITY_ZOOM,
+    back: IDENTITY_ZOOM,
+    left: IDENTITY_ZOOM,
+    right: IDENTITY_ZOOM,
+    left_pillar: IDENTITY_ZOOM,
+    right_pillar: IDENTITY_ZOOM,
+  }));
+  const handleZoomChange = useCallback((cam: CamName, next: CameraZoom) => {
+    setZoomMap((prev) => ({ ...prev, [cam]: next }));
+  }, []);
+  const resetAllZooms = useCallback(() => {
+    setZoomMap({
+      front: IDENTITY_ZOOM,
+      back: IDENTITY_ZOOM,
+      left: IDENTITY_ZOOM,
+      right: IDENTITY_ZOOM,
+      left_pillar: IDENTITY_ZOOM,
+      right_pillar: IDENTITY_ZOOM,
+    });
+  }, []);
 
   // ── Playing State ──
   const [statesMap, setStateMap] = useState<Record<CamName, PlayerState>>(
@@ -184,10 +242,14 @@ export function Viewer({
     }
   }, [isLastSegment, isSegmentsEnded]);
 
-  // Check if B-pillar cameras exist
   const hasPillarCams = useMemo(() => {
     return footage.segments.some((s) => s.left_pillar || s.right_pillar);
   }, [footage.segments]);
+
+  const segmentStarts = useMemo(
+    () => footage.segments.map((s) => s.startSeconds).filter((s) => s > 0),
+    [footage.segments],
+  );
 
   // ── Playback Info ──
   const segmentPlayedSeconds = Math.max(
@@ -213,14 +275,21 @@ export function Viewer({
   const clipPlayedSeconds = segment.startSeconds + segmentPlayedSeconds;
   const eventSeconds = calcEventSeconds(clip, footage);
 
-  // Wall-clock start of the whole footage (not the current segment), so the
-  // trip summary can place its bounds in real time.
   const footageStartMs = useMemo(() => {
     const first = footage.segments[0];
     return first ? dayjs(parseTime(first.name)).valueOf() : Number.NaN;
   }, [footage.segments]);
 
-  // ── SEI telemetry (lazy extraction + playhead sample + drive windows) ──
+  // AI candidate positions belonging to this clip (for timeline diamonds)
+  const clipCandidateMarks = useMemo(() => {
+    if (!wheelScanSummary?.candidates.length) return undefined;
+    const marks = wheelScanSummary.candidates
+      .filter((c) => c.clipName === clip.name)
+      .map((c) => c.peakSeconds);
+    return marks.length > 0 ? marks : undefined;
+  }, [wheelScanSummary?.candidates, clip.name]);
+
+  // ── SEI telemetry ──
   const {
     seiSeries,
     hasRealMetadata,
@@ -242,7 +311,6 @@ export function Viewer({
     setPlaying(true);
   };
 
-  // Notify parent exactly once when the whole clip finishes (auto-advance)
   const clipEndedNotifiedRef = useRef(false);
   useEffect(() => {
     if (!isClipEnded) {
@@ -253,6 +321,7 @@ export function Viewer({
     clipEndedNotifiedRef.current = true;
     onClipEnded?.();
   }, [isClipEnded, onClipEnded]);
+
   const seek = useCallback(
     (seconds: number) => {
       const res = calcSeekInfo(footage, seconds);
@@ -272,10 +341,6 @@ export function Viewer({
     [isClipEnded, clipPlayedSeconds, seek],
   );
 
-  /**
-   * Frame-accurate step (~1/30s). Reads the live element time — the throttled
-   * state can lag up to 120ms, which would make steps land unpredictably.
-   */
   const stepFrame = useCallback(
     (dir: 1 | -1) => {
       setPlaying(false);
@@ -308,8 +373,6 @@ export function Viewer({
       if (video.readyState >= 1) {
         video.currentTime = seekTask.seconds;
       } else {
-        // Not loaded yet (fresh mount / segment switch): setting currentTime
-        // now can be silently lost — apply it once metadata arrives.
         const target = seekTask.seconds;
         video.addEventListener(
           'loadedmetadata',
@@ -323,8 +386,7 @@ export function Viewer({
     setSeekTask(undefined);
   }, [players, seekTask, states]);
 
-  // ── Auto-seek: open event clips just before the recorded moment ──
-  // calcEventSeconds already includes the pre-roll (AEB −3s, others −5s).
+  // ── Auto-seek ──
   useEffect(() => {
     if (initialSeekSeconds !== undefined) {
       seek(initialSeekSeconds);
@@ -334,31 +396,22 @@ export function Viewer({
     if (eventSeconds === undefined || eventSeconds <= 0) return;
     seek(eventSeconds);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []); // Once per clip/review target (Viewer remounts via key)
+  }, []);
 
-  // ── Sentry focus: the event.json `camera` field says which camera fired ──
-  // Mapping per community-documented TeslaCam values; unknown values fall
-  // back to the normal grid so a wrong guess can never hide footage.
+  // ── Sentry focus ──
   const sentryCam = useMemo<CamName | undefined>(() => {
     if (clip.type !== 'sentry') return undefined;
-    const map: Record<string, CamName> = {
-      '0': 'front',
-      '3': 'left',
-      '4': 'right',
-      '5': 'back',
-    };
-    const cam = map[clip.event?.camera ?? ''];
+    const cam = parseEventCamera(clip.event?.camera);
     if (cam && footage.segments.some((s) => s[cam])) return cam;
     return undefined;
   }, [clip.type, clip.event?.camera, footage.segments]);
 
-  // ── View Type (sentry trigger camera > user preference > default) ──
+  // ── View Type ──
   const defaultView: ViewType = 'grid6';
   const [viewType, setViewTypeState] = useState<ViewType>(() => {
     if (appSettings.sentryCameraFocus && sentryCam) return sentryCam;
     const preferred = appSettings.preferredView;
     if (!preferred) return defaultView;
-    // Pillar-cam layouts fall back gracefully when the clip lacks those cams
     if (!hasPillarCams && preferred.includes('pillar')) {
       return defaultView;
     }
@@ -366,10 +419,11 @@ export function Viewer({
   });
   const setViewType = useCallback(
     (v: ViewType) => {
+      resetAllZooms();
       setViewTypeState(v);
       setAppSettings({ preferredView: v });
     },
-    [setAppSettings],
+    [resetAllZooms, setAppSettings],
   );
 
   const isSingleView = !viewType.startsWith('grid');
@@ -399,29 +453,56 @@ export function Viewer({
     ],
   );
 
-  // Filter layout options based on available cameras
-  const availableLayouts = useMemo(() => {
-    return LAYOUT_OPTIONS.filter((opt) => {
-      if (opt.id === 'left_pillar' && !hasPillarCams) return false;
-      if (opt.id === 'right_pillar' && !hasPillarCams) return false;
-      return true;
-    });
-  }, [hasPillarCams]);
+  const availableSingleCams = useMemo(
+    () =>
+      SINGLE_CAM_LAYOUTS.filter((cam) => {
+        if ((cam === 'left_pillar' || cam === 'right_pillar') && !hasPillarCams)
+          return false;
+        return true;
+      }),
+    [hasPillarCams],
+  );
+
+  const viewLabel = useCallback(
+    (v: ViewType): string => {
+      const grid = GRID_LAYOUTS.find((g) => g.id === v);
+      if (grid) return t(grid.labelKey);
+      return t(CAM_I18N_KEYS[v as CamName]);
+    },
+    [t],
+  );
 
   // ── Volume Control ──
   const [muted, setMuted] = useState(true);
-  // Re-sync on segment/layout change too: newly-mounted or reloaded <video>
-  // elements start muted (attribute), so an unmuted state must be re-applied.
   useEffect(() => {
     players.forEach((p) => {
       if (p.current) p.current.muted = muted;
     });
   }, [muted, players, segmentIndex, viewType]);
 
-  // ── UI feedback state (export state itself lives in useVideoExport) ──
+  // ── More Actions Menu ──
+  const [moreOpen, setMoreOpen] = useState(false);
+  const moreRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!moreOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (moreRef.current && !moreRef.current.contains(e.target as Node)) {
+        setMoreOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMoreOpen(false);
+    };
+    window.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [moreOpen]);
+
+  // ── UI feedback state ──
   const [toastMsg, setToastMsg] = useState<string | null>(null);
-  // Stable identity so Toast's timer isn't re-armed by every Viewer render
-  // (~8×/s during playback) — an inline closure kept toasts on screen forever.
   const closeToast = useCallback(() => setToastMsg(null), []);
   const [deleting, setDeleting] = useState(false);
 
@@ -485,7 +566,12 @@ export function Viewer({
   );
 
   const drawFrame = useCallback(
-    (ctx: CanvasRenderingContext2D, size: PlayerSize, seconds: number) => {
+    (
+      ctx: CanvasRenderingContext2D,
+      size: PlayerSize,
+      seconds: number,
+      applyZoom = false,
+    ) => {
       const { width, videoHeight, scale } = size;
       ctx.fillStyle = 'black';
       ctx.fillRect(0, 0, width, videoHeight);
@@ -502,22 +588,47 @@ export function Viewer({
           cell.width / video.videoWidth,
           cell.height / video.videoHeight,
         );
-        const w = video.videoWidth * fit,
-          h = video.videoHeight * fit;
-        ctx.drawImage(
-          video,
-          cell.x + (cell.width - w) / 2,
-          cell.y + (cell.height - h) / 2,
-          w,
-          h,
-        );
+        const w = video.videoWidth * fit;
+        const h = video.videoHeight * fit;
+        const zoom = applyZoom ? zoomMap[cell.cam] : IDENTITY_ZOOM;
+
+        if (zoom && zoom.scale > 1.02) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(cell.x, cell.y, cell.width, cell.height);
+          ctx.clip();
+          const cx = cell.x + cell.width / 2 + zoom.panX * cell.width;
+          const cy = cell.y + cell.height / 2 + zoom.panY * cell.height;
+          ctx.translate(cx, cy);
+          ctx.scale(zoom.scale, zoom.scale);
+          ctx.translate(
+            -(cell.x + cell.width / 2),
+            -(cell.y + cell.height / 2),
+          );
+          ctx.drawImage(
+            video,
+            cell.x + (cell.width - w) / 2,
+            cell.y + (cell.height - h) / 2,
+            w,
+            h,
+          );
+          ctx.restore();
+        } else {
+          ctx.drawImage(
+            video,
+            cell.x + (cell.width - w) / 2,
+            cell.y + (cell.height - h) / 2,
+            w,
+            h,
+          );
+        }
       }
       if (viewType.startsWith('grid')) {
         drawLabels(ctx, viewType, localizedCamLabels, scale, videoHeight);
       }
       drawExportBar(ctx, size, frameAt(seconds));
     },
-    [viewType, refMap, localizedCamLabels, frameAt],
+    [viewType, refMap, localizedCamLabels, frameAt, zoomMap],
   );
 
   const {
@@ -600,12 +711,10 @@ export function Viewer({
           jump(event.shiftKey ? 1 : 5);
           break;
         case 'Comma':
-          // Frame step back — pauses playback for precise scrubbing
           event.preventDefault();
           stepFrame(-1);
           break;
         case 'Period':
-          // Frame step forward
           event.preventDefault();
           stepFrame(1);
           break;
@@ -642,12 +751,12 @@ export function Viewer({
     return () => window.removeEventListener('keydown', handleKeyboardControl);
   }, [handleKeyboardControl]);
 
-  // ── Screenshots ──
+  // ── Screenshots (captures zoomed crop if user zoomed in on a plate/wheel) ──
   const exportScreenshot = useCallback(async () => {
     try {
       const size = resolveCanvasSize();
       const ctx = canvasContext(size.width, size.height);
-      drawFrame(ctx, size, clipPlayedSeconds);
+      drawFrame(ctx, size, clipPlayedSeconds, true);
       ctx.canvas.toBlob(
         async (blob) => {
           if (!blob) return;
@@ -677,6 +786,7 @@ export function Viewer({
   }, [clip.name, drawFrame, resolveCanvasSize, viewType, t, clipPlayedSeconds]);
 
   const deleteClip = useCallback(async () => {
+    setMoreOpen(false);
     if (!onDelete || deleting || exporting) return;
     setDeleting(true);
     try {
@@ -701,6 +811,7 @@ export function Viewer({
 
   // ── CSV Export ──
   const exportCSV = useCallback(async () => {
+    setMoreOpen(false);
     if (!footage.seiData || footage.seiData.length === 0) {
       setToastMsg(t('toast.noMetadata'));
       return;
@@ -742,7 +853,6 @@ export function Viewer({
     return genAllMapLinks(clip.event);
   }, [clip.event]);
 
-  // ── Render helpers for each layout ──
   const renderPlayer = useCallback(
     (cam: CamName) => (
       <Player
@@ -752,6 +862,8 @@ export function Viewer({
         playing={playing}
         playbackRate={playbackRate}
         full={isSingleView && viewType === cam}
+        zoom={zoomMap[cam]}
+        onZoomChange={handleZoomChange}
         onChangeState={handleChangeState}
         unique={cam}
         index={segmentIndex}
@@ -764,6 +876,8 @@ export function Viewer({
       playbackRate,
       isSingleView,
       viewType,
+      zoomMap,
+      handleZoomChange,
       handleChangeState,
       segmentIndex,
       refMap,
@@ -771,12 +885,12 @@ export function Viewer({
     ],
   );
 
+  const hasExportMarks = exportIn !== undefined || exportOut !== undefined;
   const hasExportRange =
     exportIn !== undefined && exportOut !== undefined && exportOut > exportIn;
   const exportStart = hasExportRange ? exportIn : clipPlayedSeconds;
   const exportRange = `${formatExportPoint(exportStart)}–${formatExportPoint(exportStart + exportableSeconds)}`;
-  const exportView =
-    LAYOUT_OPTIONS.find((option) => option.id === viewType)?.label ?? viewType;
+  const exportView = viewLabel(viewType);
   const exportResolution =
     exportSettings.videoMaxWidth === 3840
       ? '4K'
@@ -798,7 +912,7 @@ export function Viewer({
         };
 
   return (
-    <div className="animate-fade-in relative flex h-full min-h-0 flex-col gap-3">
+    <div className="animate-fade-in relative flex h-full min-h-0 flex-col gap-2">
       <Toast message={toastMsg} onClose={closeToast} />
       <ExportModal
         open={exporting}
@@ -813,58 +927,157 @@ export function Viewer({
         onCancel={cancelExport}
       />
 
-      <div className="absolute top-7 right-6 z-20 flex items-center gap-2">
-        {mapLinks.map((link) => (
-          <a
-            key={link.provider}
-            href={link.url}
-            target="_blank"
-            rel="noreferrer"
-            className="glass-panel rounded-md px-3 py-1.5 text-xs font-medium text-neutral-300 transition-colors hover:bg-white/10 hover:text-white"
-          >
-            {link.label}
-          </a>
-        ))}
-        <button
-          onClick={togglePiP}
-          className="glass-panel rounded-md px-2 py-1.5 text-neutral-300 transition-colors hover:bg-white/10 hover:text-white"
-          title="Picture in Picture (P)"
-        >
-          <MdPictureInPicture size={16} />
-        </button>
-        <button
-          onClick={deleteClip}
-          disabled={deleting || exporting}
-          className="glass-panel rounded-md px-3 py-1.5 text-xs font-medium text-neutral-300 transition-colors hover:bg-white/10 hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          <span className="inline-flex items-center gap-1.5">
-            <IoTrashOutline size={14} />
-            {deleting ? t('viewer.deleting') : t('viewer.deleteClip')}
-          </span>
-        </button>
-        <button
-          onClick={exportScreenshot}
-          className="glass-panel rounded-md px-3 py-1.5 text-xs font-medium text-neutral-300 transition-colors hover:bg-white/10 hover:text-white"
-        >
-          {t('viewer.snapshot')}
-        </button>
-        {hasRealMetadata && (
+      {/* ── Dedicated Stage Toolbar (zero overlap with video feeds!) ── */}
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
+        {/* Left: Multi-grid & Single-camera Switcher */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          <div className="bg-surface-panel flex items-center gap-0.5 rounded-lg border border-white/[0.07] p-0.5">
+            {GRID_LAYOUTS.map((opt) => (
+              <button
+                type="button"
+                key={opt.id}
+                onClick={() => setViewType(opt.id)}
+                className={clsx(
+                  'rounded-md px-2.5 py-1 text-xs font-medium transition-colors',
+                  viewType === opt.id
+                    ? 'bg-white text-black shadow-xs'
+                    : 'text-neutral-400 hover:bg-white/[0.05] hover:text-neutral-200',
+                )}
+              >
+                {t(opt.labelKey)}
+              </button>
+            ))}
+          </div>
+
+          <div className="bg-surface-panel flex items-center gap-0.5 rounded-lg border border-white/[0.07] p-0.5">
+            {availableSingleCams.map((cam) => (
+              <button
+                type="button"
+                key={cam}
+                onClick={() => setViewType(cam)}
+                className={clsx(
+                  'rounded-md px-2 py-1 text-[11px] font-medium transition-colors',
+                  viewType === cam
+                    ? 'bg-white text-black shadow-xs'
+                    : 'text-neutral-400 hover:bg-white/[0.05] hover:text-neutral-200',
+                )}
+              >
+                {t(CAM_I18N_KEYS[cam])}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Right: AI Wheel Scan, Snapshot, Maps & Isolated More Menu */}
+        <div className="flex items-center gap-1.5">
+          {onToggleWheelScan && wheelScanSummary && (
+            <WheelScanTriggerButton
+              open={wheelScanOpen}
+              summary={wheelScanSummary}
+              onClick={onToggleWheelScan}
+            />
+          )}
+
+          {mapLinks.length > 0 && (
+            <div className="bg-surface-elevated flex h-8 items-center rounded-lg border border-white/[0.08] px-1">
+              <IoLocationOutline
+                size={13}
+                className="mx-1 shrink-0 text-neutral-400"
+              />
+              {mapLinks.map((link, idx) => (
+                <a
+                  key={link.provider}
+                  href={link.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className={clsx(
+                    'rounded px-2 py-1 text-[11px] font-medium text-neutral-300 transition-colors hover:bg-white/[0.08] hover:text-white',
+                    idx > 0 && 'border-l border-white/[0.06]',
+                  )}
+                >
+                  {link.label}
+                </a>
+              ))}
+            </div>
+          )}
+
           <button
-            onClick={exportCSV}
-            className="glass-panel rounded-md px-3 py-1.5 text-xs font-medium text-neutral-300 transition-colors hover:bg-white/10 hover:text-white"
+            type="button"
+            onClick={exportScreenshot}
+            className="bg-surface-elevated hover:bg-surface-hover inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/[0.08] px-2.5 text-xs font-medium text-neutral-200 transition-colors hover:text-white"
+            title={t('viewer.zoomHint')}
           >
-            {t('viewer.exportCsv')}
+            <IoCameraOutline size={15} />
+            <span>{t('viewer.snapshot')}</span>
           </button>
-        )}
+
+          {/* More Menu — isolates PiP, CSV, and destructive Delete */}
+          <div ref={moreRef} className="relative">
+            <button
+              type="button"
+              onClick={() => setMoreOpen((v) => !v)}
+              aria-label={t('viewer.moreActions')}
+              aria-expanded={moreOpen}
+              className="bg-surface-elevated hover:bg-surface-hover flex h-8 w-8 items-center justify-center rounded-lg border border-white/[0.08] text-neutral-300 transition-colors hover:text-white"
+              title={t('viewer.moreActions')}
+            >
+              <IoEllipsisHorizontal size={16} />
+            </button>
+
+            {moreOpen && (
+              <div className="bg-surface-elevated absolute top-full right-0 z-40 mt-1.5 min-w-44 overflow-hidden rounded-xl border border-white/10 p-1 shadow-2xl">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMoreOpen(false);
+                    void togglePiP();
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs text-neutral-200 transition-colors hover:bg-white/[0.07]"
+                >
+                  <MdPictureInPicture size={15} className="text-neutral-400" />
+                  <span>{t('viewer.pip')}</span>
+                </button>
+
+                {hasRealMetadata && (
+                  <button
+                    type="button"
+                    onClick={exportCSV}
+                    className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs text-neutral-200 transition-colors hover:bg-white/[0.07]"
+                  >
+                    <IoDownloadOutline size={15} className="text-neutral-400" />
+                    <span>{t('viewer.exportCsv')}</span>
+                  </button>
+                )}
+
+                {onDelete && (
+                  <>
+                    <div className="my-1 border-t border-white/[0.06]" />
+                    <button
+                      type="button"
+                      onClick={deleteClip}
+                      disabled={deleting || exporting}
+                      className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs text-red-400 transition-colors hover:bg-red-500/12 hover:text-red-300 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      <IoTrashOutline size={15} />
+                      <span>
+                        {deleting
+                          ? t('viewer.deleting')
+                          : t('viewer.deleteClip')}
+                      </span>
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
       </div>
 
-      {/* Main Stage */}
-      <div className="relative flex-1 overflow-hidden rounded-xl bg-black shadow-2xl ring-1 ring-white/10">
-        {/* GPS track panel (renders only when the clip has GPS data) */}
+      {/* ── Main Video Stage (100% unobstructed) ── */}
+      <div className="relative min-h-0 flex-1 overflow-hidden rounded-xl bg-black shadow-2xl ring-1 ring-white/10">
         <TrackMap data={seiSeries} playedSeconds={clipPlayedSeconds} />
 
         <div ref={stageRef} className="absolute inset-0">
-          {/* Keep every camera mounted across layout changes so seeking and playback stay in sync. */}
           {ALL_CAMS.map((cam) => {
             const cell = cells.find((c) => c.cam === cam);
             return (
@@ -895,47 +1108,84 @@ export function Viewer({
         </div>
       </div>
 
-      {/* Codec notice — explains an empty dashboard instead of leaving it ambiguous */}
+      {/* Codec notice */}
       {unsupportedCodec && (
-        <div className="glass-panel flex items-start gap-2 rounded-xl border border-amber-400/25 px-3.5 py-2 text-[11px] leading-relaxed text-amber-200/90">
-          <IoWarningOutline className="mt-px shrink-0" size={14} />
+        <div className="bg-surface-panel flex items-start gap-2 rounded-lg border border-amber-400/25 px-3 py-1.5 text-[11px] leading-relaxed text-amber-200/90">
+          <IoWarningOutline className="mt-0.5 shrink-0" size={14} />
           <span>{t('viewer.codecUnsupported')}</span>
         </div>
       )}
 
-      {/* Driving telemetry strip */}
+      {/* Driving telemetry HUD */}
       <Dashboard
         data={currentSEI}
         timeText={formatTime}
         locationText={locationText}
       />
 
-      {/* Trip summary stays in the document flow so it never covers a camera. */}
+      {/* Slim collapsible Trip Summary digest */}
       <TripReport data={seiSeries} startTimeMs={footageStartMs} />
 
-      {/* View Switcher */}
-      <div className="flex flex-wrap justify-center gap-1.5">
-        {availableLayouts.map((opt) => (
-          <button
-            key={opt.id}
-            onClick={() => setViewType(opt.id)}
-            className={clsx(
-              'rounded-full border px-3 py-1 text-[11px] font-medium tracking-wider uppercase transition-all',
-              viewType === opt.id
-                ? 'border-white bg-white text-black'
-                : 'bg-surface-panel border-white/5 text-neutral-500 hover:border-white/20 hover:text-neutral-300',
-            )}
-          >
-            {opt.label}
-          </button>
-        ))}
-      </div>
+      {/* Rapid Candidate Review Navigation Strip (shown when stepping AI scan results) */}
+      {activeReview && (
+        <div className="mx-auto flex w-full max-w-6xl items-center justify-between gap-3 rounded-lg border border-amber-400/25 bg-amber-400/[0.07] px-3 py-1.5 text-xs">
+          <div className="flex min-w-0 items-center gap-2 text-amber-100">
+            <span className="rounded bg-amber-400/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-200 tabular-nums">
+              {t('wheelScan.reviewingProgress', {
+                current: activeReview.index + 1,
+                total: activeReview.total,
+              })}
+            </span>
+            <span className="truncate text-neutral-200">
+              {t(CAM_I18N_KEYS[activeReview.candidate.camera as CamName])} ·{' '}
+              <span className="font-mono tabular-nums">
+                {formatDuration(activeReview.candidate.startSeconds)}–
+                {formatDuration(activeReview.candidate.endSeconds)}
+              </span>{' '}
+              · {t('wheelScan.highestRisk')}{' '}
+              <strong className="font-mono text-amber-300 tabular-nums">
+                {activeReview.candidate.score}
+              </strong>
+            </span>
+          </div>
+          <div className="flex shrink-0 items-center gap-1">
+            <button
+              type="button"
+              onClick={activeReview.onPrev}
+              disabled={activeReview.index <= 0}
+              className="inline-flex items-center gap-0.5 rounded-md bg-white/[0.08] px-2 py-1 text-[11px] font-medium text-neutral-200 transition-colors hover:bg-white/15 disabled:opacity-35"
+            >
+              <IoChevronBack size={12} />
+              <span>{t('wheelScan.prevCandidate')}</span>
+            </button>
+            <button
+              type="button"
+              onClick={activeReview.onNext}
+              disabled={activeReview.index >= activeReview.total - 1}
+              className="inline-flex items-center gap-0.5 rounded-md bg-white/[0.08] px-2 py-1 text-[11px] font-medium text-neutral-200 transition-colors hover:bg-white/15 disabled:opacity-35"
+            >
+              <span>{t('wheelScan.nextCandidate')}</span>
+              <IoChevronForward size={12} />
+            </button>
+            <button
+              type="button"
+              onClick={activeReview.onDismiss}
+              className="ml-1 rounded p-1 text-neutral-400 transition-colors hover:bg-white/10 hover:text-white"
+              aria-label={t('settings.close')}
+            >
+              <VscClose size={14} />
+            </button>
+          </div>
+        </div>
+      )}
 
-      {/* Control Bar */}
-      <div className="glass-panel mx-auto flex w-full max-w-6xl flex-col gap-3 rounded-2xl p-4">
-        {/* Timeline */}
-        <div className="flex items-center gap-3 text-xs font-medium text-neutral-500">
-          <span>{formatDuration(clipPlayedSeconds)}</span>
+      {/* ── Compact Control Bar ── */}
+      <div className="bg-surface-panel/95 mx-auto flex w-full max-w-6xl flex-col gap-2 rounded-xl border border-white/[0.07] px-4 py-2.5 shadow-xl">
+        {/* Timeline Row */}
+        <div className="flex items-center gap-3 font-mono text-xs font-medium text-neutral-400 tabular-nums">
+          <span className="w-11 text-left">
+            {formatDuration(clipPlayedSeconds)}
+          </span>
           <div className="flex-1">
             <Progress
               value={clipPlayedSeconds}
@@ -944,84 +1194,99 @@ export function Viewer({
               exportIn={exportIn}
               exportOut={exportOut}
               speedData={seiSeries}
+              segmentStarts={segmentStarts}
               warnMarks={incidentMarks}
               warnLabel={t('viewer.hardBraking')}
+              candidateMarks={clipCandidateMarks}
+              candidateLabel={t('viewer.aiCandidateMark')}
               onChange={seek}
+              onExportInChange={setExportIn}
+              onExportOutChange={setExportOut}
             />
           </div>
-          <span>{formatDuration(footage.duration)}</span>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-x-5 gap-y-1 border-t border-white/5 pt-3 text-[11px] text-neutral-400">
-          <span>
-            <span className="text-neutral-500">{t('export.range')}</span>{' '}
-            <span className="ml-1 font-medium text-neutral-200 tabular-nums">
-              {shownExportDetails.range}
-            </span>
-          </span>
-          <span>
-            <span className="text-neutral-500">{t('export.duration')}</span>{' '}
-            <span className="ml-1 font-medium text-neutral-200 tabular-nums">
-              {formatDuration(shownExportDetails.duration)}
-            </span>
-          </span>
-          <span>
-            <span className="text-neutral-500">{t('export.view')}</span>{' '}
-            <span className="ml-1 font-medium text-neutral-200">
-              {shownExportDetails.view}
-            </span>
-          </span>
-          <span>
-            <span className="text-neutral-500">{t('export.resolution')}</span>{' '}
-            <span className="ml-1 font-medium text-neutral-200">
-              {shownExportDetails.resolution}
-            </span>
+          <span className="w-11 text-right text-neutral-500">
+            {formatDuration(footage.duration)}
           </span>
         </div>
 
-        {/* Buttons */}
-        <div className="flex items-center justify-between">
-          {/* Left: Export Tools */}
-          <div className="flex items-center gap-2">
-            <div className="flex items-center gap-1 rounded-lg bg-white/5 p-1">
+        {/* Conditional Export Details Row — only shown when IN/OUT is active or exporting */}
+        {(hasExportMarks || exporting) && (
+          <div className="flex flex-wrap items-center gap-x-5 gap-y-1 rounded-lg bg-white/[0.03] px-2.5 py-1 text-[11px] text-neutral-400">
+            <span>
+              <span className="text-neutral-500">{t('export.range')}</span>{' '}
+              <span className="ml-1 font-mono font-medium text-neutral-200 tabular-nums">
+                {shownExportDetails.range}
+              </span>
+            </span>
+            <span>
+              <span className="text-neutral-500">{t('export.duration')}</span>{' '}
+              <span className="ml-1 font-mono font-medium text-neutral-200 tabular-nums">
+                {formatDuration(shownExportDetails.duration)}
+              </span>
+            </span>
+            <span>
+              <span className="text-neutral-500">{t('export.view')}</span>{' '}
+              <span className="ml-1 font-medium text-neutral-200">
+                {shownExportDetails.view}
+              </span>
+            </span>
+            <span>
+              <span className="text-neutral-500">{t('export.resolution')}</span>{' '}
+              <span className="ml-1 font-mono font-medium text-neutral-200 tabular-nums">
+                {shownExportDetails.resolution}
+              </span>
+            </span>
+          </div>
+        )}
+
+        {/* Action & Transport Row */}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          {/* Left: Trim & Export */}
+          <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-0.5 rounded-lg border border-white/[0.06] bg-black/35 p-0.5">
               <button
+                type="button"
                 onClick={markExportIn}
                 className={clsx(
-                  'rounded px-2 py-1 text-[10px]',
+                  'rounded-md px-2 py-1 font-mono text-[11px] tabular-nums transition-colors',
                   exportIn !== undefined
-                    ? 'bg-brand-primary/20 text-brand-primary'
-                    : 'text-neutral-500 hover:text-neutral-300',
+                    ? 'bg-ap-blue/20 text-sky-300'
+                    : 'text-neutral-400 hover:bg-white/[0.05] hover:text-neutral-200',
                 )}
                 title={t('export.setIn')}
               >
                 {t('export.in')} {formatExportPoint(exportIn)}
               </button>
               <button
+                type="button"
                 onClick={markExportOut}
                 className={clsx(
-                  'rounded px-2 py-1 text-[10px]',
+                  'rounded-md px-2 py-1 font-mono text-[11px] tabular-nums transition-colors',
                   exportOut !== undefined
-                    ? 'bg-brand-primary/20 text-brand-primary'
-                    : 'text-neutral-500 hover:text-neutral-300',
+                    ? 'bg-ap-blue/20 text-sky-300'
+                    : 'text-neutral-400 hover:bg-white/[0.05] hover:text-neutral-200',
                 )}
                 title={t('export.setOut')}
               >
                 {t('export.out')} {formatExportPoint(exportOut)}
               </button>
-              {(exportIn !== undefined || exportOut !== undefined) && (
+              {hasExportMarks && (
                 <button
+                  type="button"
                   onClick={() => {
                     setExportIn(undefined);
                     setExportOut(undefined);
                   }}
-                  className="rounded px-1.5 py-1 text-[10px] text-neutral-600 hover:text-neutral-300"
+                  className="rounded px-1.5 py-1 text-[10px] text-neutral-500 transition-colors hover:text-neutral-200"
                   title={t('viewer.clearInOut')}
                 >
                   ✕
                 </button>
               )}
             </div>
+
             <button
+              type="button"
               onClick={() => {
                 setActiveExportDetails({
                   range: exportRange,
@@ -1032,15 +1297,17 @@ export function Viewer({
                 void exportCurrentView();
               }}
               disabled={exporting || exportableSeconds <= 0}
-              className="bg-brand-primary disabled:hover:bg-brand-primary flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs text-white transition-colors hover:bg-red-600 disabled:opacity-50"
+              className="bg-brand-primary disabled:hover:bg-brand-primary flex h-8 items-center gap-1 rounded-lg px-3 text-xs font-medium text-white transition-colors hover:bg-red-600 disabled:opacity-50"
             >
               {exporting ? t('viewer.exporting') : t('viewer.exportClip')}
             </button>
+
             {eventSeconds !== undefined && (
               <button
+                type="button"
                 onClick={quickExportEvent}
                 disabled={exporting}
-                className="rounded-lg border border-amber-400/25 bg-amber-400/10 px-3 py-1.5 text-xs text-amber-200 transition-colors hover:bg-amber-400/15 disabled:opacity-50"
+                className="h-8 rounded-lg border border-amber-400/25 bg-amber-400/10 px-2.5 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-400/15 disabled:opacity-50"
                 title={t('viewer.quickExportEventHint')}
               >
                 {t('viewer.quickExportEvent')}
@@ -1048,69 +1315,103 @@ export function Viewer({
             )}
           </div>
 
-          {/* Center: Playback */}
-          <div className="flex items-center gap-6">
-            <IconBtn onClick={() => jump(-5)}>
-              <span className="text-sm font-semibold tabular-nums">-5s</span>
-            </IconBtn>
+          {/* Center: Playback + Explicit Frame-Step Buttons */}
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => jump(-5)}
+              className="rounded-lg px-2 py-1.5 font-mono text-xs font-semibold text-neutral-300 tabular-nums transition-colors hover:bg-white/[0.08] hover:text-white"
+            >
+              -5s
+            </button>
+            <button
+              type="button"
+              onClick={() => stepFrame(-1)}
+              title={t('viewer.stepPrevFrame')}
+              className="inline-flex items-center gap-0.5 rounded-lg border border-white/[0.06] bg-white/[0.03] px-2 py-1 text-[11px] font-medium text-neutral-300 transition-colors hover:bg-white/[0.09] hover:text-white"
+            >
+              <MdSkipPrevious size={14} />
+              <span>{t('viewer.frameShortPrev')}</span>
+            </button>
+
             {isClipEnded ? (
               <button
+                type="button"
                 onClick={replay}
-                className="flex h-12 w-12 items-center justify-center rounded-full bg-white text-black transition-transform hover:scale-105"
+                className="mx-1 flex h-10 w-10 items-center justify-center rounded-full bg-white text-black shadow transition-transform hover:scale-105"
               >
-                <MdReplay size={24} />
+                <MdReplay size={20} />
               </button>
             ) : (
               <button
+                type="button"
                 onClick={() => setPlaying(!playing)}
-                className="flex h-12 w-12 items-center justify-center rounded-full bg-white text-black transition-transform hover:scale-105"
+                className="mx-1 flex h-10 w-10 items-center justify-center rounded-full bg-white text-black shadow transition-transform hover:scale-105"
                 title="Play/Pause (Space)"
               >
-                {playing ? <IoPause size={24} /> : <IoPlay size={24} />}
+                {playing ? <IoPause size={20} /> : <IoPlay size={20} />}
               </button>
             )}
-            <IconBtn onClick={() => jump(5)}>
-              <span className="text-sm font-semibold tabular-nums">+5s</span>
-            </IconBtn>
+
+            <button
+              type="button"
+              onClick={() => stepFrame(1)}
+              title={t('viewer.stepNextFrame')}
+              className="inline-flex items-center gap-0.5 rounded-lg border border-white/[0.06] bg-white/[0.03] px-2 py-1 text-[11px] font-medium text-neutral-300 transition-colors hover:bg-white/[0.09] hover:text-white"
+            >
+              <span>{t('viewer.frameShortNext')}</span>
+              <MdSkipNext size={14} />
+            </button>
+            <button
+              type="button"
+              onClick={() => jump(5)}
+              className="rounded-lg px-2 py-1.5 font-mono text-xs font-semibold text-neutral-300 tabular-nums transition-colors hover:bg-white/[0.08] hover:text-white"
+            >
+              +5s
+            </button>
           </div>
 
-          {/* Right: Event Jump & Speed & Shortcuts */}
-          <div className="flex items-center gap-3">
+          {/* Right: Jump to Event, Rate, Mute & Inline Shortcut Popover */}
+          <div className="flex items-center gap-2">
             {eventSeconds !== undefined && (
               <button
+                type="button"
                 onClick={() => seek(eventSeconds)}
-                className="text-brand-primary text-xs font-medium tracking-wider uppercase hover:text-red-400"
+                className="bg-brand-primary/15 text-brand-primary hover:bg-brand-primary/25 h-8 rounded-lg px-2.5 text-xs font-medium transition-colors"
               >
                 {t('viewer.jumpToEvent')}
               </button>
             )}
             <Rate value={playbackRate} onChange={setPlaybackRate} />
             <button
+              type="button"
               onClick={() => setMuted((m) => !m)}
-              className="rounded-lg p-2 text-neutral-400 transition-colors hover:bg-white/10 hover:text-white"
+              className="flex h-8 w-8 items-center justify-center rounded-lg text-neutral-400 transition-colors hover:bg-white/[0.08] hover:text-white"
               title={muted ? t('viewer.unmute') : t('viewer.mute')}
             >
-              {muted ? <IoVolumeMute size={18} /> : <IoVolumeHigh size={18} />}
+              {muted ? <IoVolumeMute size={17} /> : <IoVolumeHigh size={17} />}
             </button>
-          </div>
-        </div>
 
-        {/* Keyboard shortcuts — hover tooltip */}
-        <div className="group/kb relative flex justify-center">
-          <span className="cursor-default text-[10px] text-neutral-600 transition-colors group-hover/kb:text-neutral-400">
-            ⌨
-          </span>
-          <div className="pointer-events-none absolute bottom-full left-1/2 z-40 mb-2 hidden -translate-x-1/2 rounded-lg bg-neutral-900 px-4 py-2 whitespace-nowrap shadow-xl ring-1 ring-white/10 group-hover/kb:block">
-            <div className="flex gap-4 text-[10px] text-neutral-400">
-              <span>{t('viewer.hint.playPause')}</span>
-              <span>{t('viewer.hint.seek')}</span>
-              <span>{t('viewer.hint.fineSeek')}</span>
-              <span>{t('viewer.hint.frameStep')}</span>
-              <span>{t('viewer.hint.clipNav')}</span>
-              <span>M: {t('viewer.mute')}</span>
-              <span>{t('viewer.hint.fullscreen')}</span>
-              <span>{t('viewer.hint.pip')}</span>
-              <span>{t('viewer.hint.inOut')}</span>
+            <div className="group/kb relative flex items-center">
+              <span
+                aria-label="Keyboard shortcuts"
+                className="flex h-8 w-7 cursor-default items-center justify-center rounded-lg text-xs text-neutral-500 transition-colors group-hover/kb:bg-white/[0.06] group-hover/kb:text-neutral-200"
+              >
+                ⌨
+              </span>
+              <div className="bg-surface-elevated pointer-events-none absolute right-0 bottom-full z-40 mb-2 hidden rounded-xl border border-white/10 px-3.5 py-2.5 shadow-2xl group-hover/kb:block">
+                <div className="grid grid-cols-3 gap-x-5 gap-y-1.5 text-[11px] whitespace-nowrap text-neutral-300">
+                  <span>{t('viewer.hint.playPause')}</span>
+                  <span>{t('viewer.hint.seek')}</span>
+                  <span>{t('viewer.hint.fineSeek')}</span>
+                  <span>{t('viewer.hint.frameStep')}</span>
+                  <span>{t('viewer.hint.clipNav')}</span>
+                  <span>M: {t('viewer.mute')}</span>
+                  <span>{t('viewer.hint.fullscreen')}</span>
+                  <span>{t('viewer.hint.pip')}</span>
+                  <span>{t('viewer.hint.inOut')}</span>
+                </div>
+              </div>
             </div>
           </div>
         </div>

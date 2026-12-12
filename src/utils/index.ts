@@ -7,6 +7,7 @@ export * from './detectCodec';
 export * from './detectIncidents';
 export * from './exportLayout';
 export * from './formatDuration';
+export * from './formatReason';
 export * from './genClips';
 export * from './genFootage';
 export * from './genLocationUrl';

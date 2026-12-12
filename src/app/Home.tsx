@@ -1,13 +1,18 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { MdFolderOpen, MdLockOutline, MdUsb } from 'react-icons/md';
 
-import { Viewer } from '../components';
-import { Dashboard } from '../components/Dashboard';
+import type { VisionCandidate } from '../../electron/visionTypes';
 import { Sidebar } from '../components/Sidebar';
 import { TitleBar } from '../components/TitleBar';
 import { Toast } from '../components/Toast';
 import { TslMark } from '../components/TslMark';
 import { useAppSettings } from '../components/useAppSettings';
-import { WheelScan } from '../components/WheelScan';
+import { type ActiveCandidateReview, Viewer } from '../components/Viewer';
+import {
+  WheelScan,
+  type WheelScanSummary,
+  WheelScanTriggerButton,
+} from '../components/WheelScan';
 import { useI18n } from '../i18n';
 import {
   type CamClip,
@@ -56,6 +61,17 @@ export function Home({
     seconds: number;
     nonce: number;
   }>();
+
+  // ── Wheel Scan Drawer & Rapid Candidate Review State ──
+  const [wheelScanOpen, setWheelScanOpen] = useState(false);
+  const [wheelScanSummary, setWheelScanSummary] = useState<WheelScanSummary>({
+    scanning: false,
+    percent: 0,
+    candidates: [],
+  });
+  const [reviewList, setReviewList] = useState<VisionCandidate[]>([]);
+  const [activeCandidateId, setActiveCandidateId] = useState<string>();
+
   const deletingRef = useRef(false);
   const exportingRef = useRef(false);
   const mountedRef = useRef(true);
@@ -85,13 +101,57 @@ export function Home({
     },
     [loader],
   );
+
   const reviewWheelCandidate = useCallback(
-    async (item: CamClip, seconds: number) => {
+    async (
+      item: CamClip,
+      seconds: number,
+      candidate: VisionCandidate,
+      orderedCandidates: VisionCandidate[],
+    ) => {
+      setActiveCandidateId(candidate.id);
+      setReviewList(orderedCandidates);
       setReviewSeek({ clipName: item.name, seconds, nonce: Date.now() });
       await loadClip(item);
     },
     [loadClip],
   );
+
+  const stepReviewCandidate = useCallback(
+    (offset: -1 | 1) => {
+      if (!activeCandidateId || reviewList.length === 0) return;
+      const idx = reviewList.findIndex((c) => c.id === activeCandidateId);
+      if (idx < 0) return;
+      const target = reviewList[idx + offset];
+      if (!target) return;
+      const targetClip = itemsRef.current.find(
+        (c) => c.name === target.clipName,
+      );
+      if (!targetClip) return;
+      void reviewWheelCandidate(
+        targetClip,
+        Math.max(0, target.startSeconds - 3),
+        target,
+        reviewList,
+      );
+    },
+    [activeCandidateId, reviewList, reviewWheelCandidate],
+  );
+
+  const activeReview = useMemo<ActiveCandidateReview | undefined>(() => {
+    if (!activeCandidateId || reviewList.length === 0) return undefined;
+    const index = reviewList.findIndex((c) => c.id === activeCandidateId);
+    if (index < 0) return undefined;
+    return {
+      candidate: reviewList[index],
+      index,
+      total: reviewList.length,
+      onPrev: () => stepReviewCandidate(-1),
+      onNext: () => stepReviewCandidate(1),
+      onDismiss: () => setActiveCandidateId(undefined),
+    };
+  }, [activeCandidateId, reviewList, stepReviewCandidate]);
+
   const selectRelativeClip = useCallback(
     (offset: number) => {
       const list = visibleRef.current;
@@ -209,6 +269,9 @@ export function Home({
     },
     [onBusyChange],
   );
+  const toggleWheelScan = useCallback(() => {
+    setWheelScanOpen((v) => !v);
+  }, []);
 
   return (
     <div className="bg-surface-base flex h-screen w-screen flex-col overflow-hidden text-gray-200">
@@ -218,40 +281,43 @@ export function Home({
         <Sidebar
           items={items}
           activeClip={clip}
+          currentFolder={lastFolder}
           onSelect={loadClip}
           onOpenFolder={openFolder}
           onVisibleItemsChange={handleVisibleItems}
         />
-        <div className="from-surface-base relative flex flex-1 flex-col overflow-hidden bg-gradient-to-br to-[#111]">
-          <div className="pointer-events-none absolute inset-x-0 top-0 z-10 h-24 bg-gradient-to-b from-black/50 to-transparent" />
-          <WheelScan items={items} onReview={reviewWheelCandidate} />
+
+        {/* Center Workspace */}
+        <div className="bg-surface-base relative flex min-w-0 flex-1 flex-col overflow-hidden">
           {clip ? (
             footage ? (
-              <div className="flex h-full min-h-0 w-full flex-col">
-                <div className="animate-fade-in flex min-h-0 flex-1 flex-col justify-center p-4 delay-100">
-                  <Viewer
-                    key={`${clipIdentity(clip)}:${revision}:${reviewSeek?.clipName === clip.name ? reviewSeek.nonce : 0}`}
-                    clip={clip}
-                    footage={footage}
-                    initialSeekSeconds={
-                      reviewSeek?.clipName === clip.name
-                        ? reviewSeek.seconds
-                        : undefined
-                    }
-                    onFootageUpdate={(next) =>
-                      loader.update(clip, revision, next)
-                    }
-                    onDelete={handleDeleteClip}
-                    onExportingChange={handleExportingChange}
-                    onClipEnded={handleClipEnded}
-                  />
-                </div>
+              <div className="flex h-full min-h-0 w-full flex-col px-3.5 py-2.5">
+                <Viewer
+                  key={`${clipIdentity(clip)}:${revision}:${reviewSeek?.clipName === clip.name ? reviewSeek.nonce : 0}`}
+                  clip={clip}
+                  footage={footage}
+                  initialSeekSeconds={
+                    reviewSeek?.clipName === clip.name
+                      ? reviewSeek.seconds
+                      : undefined
+                  }
+                  onFootageUpdate={(next) =>
+                    loader.update(clip, revision, next)
+                  }
+                  onDelete={handleDeleteClip}
+                  onExportingChange={handleExportingChange}
+                  onClipEnded={handleClipEnded}
+                  wheelScanOpen={wheelScanOpen}
+                  wheelScanSummary={wheelScanSummary}
+                  onToggleWheelScan={toggleWheelScan}
+                  activeReview={activeReview}
+                />
               </div>
             ) : (
               <div className="flex flex-1 items-center justify-center">
                 <div className="flex flex-col items-center gap-4">
-                  <div className="border-brand-primary h-12 w-12 animate-spin rounded-full border-2 border-t-transparent" />
-                  <span className="text-sm font-medium tracking-wider text-neutral-400">
+                  <div className="border-brand-primary h-10 w-10 animate-spin rounded-full border-2 border-t-transparent" />
+                  <span className="text-xs font-medium tracking-wider text-neutral-400">
                     {loadProgress
                       ? t('home.loadingProgress', {
                           current: loadProgress.current,
@@ -273,43 +339,81 @@ export function Home({
               </div>
             )
           ) : (
-            <div className="relative flex flex-1 flex-col text-neutral-600 select-none">
-              <div className="flex flex-1 flex-col items-center justify-center gap-6 px-6">
-                <div className="flex flex-col items-center gap-4">
-                  <TslMark size="lg" />
-                  <div className="flex flex-col items-center gap-2 text-center">
-                    <div className="text-brand-primary/80 text-xs font-semibold tracking-[0.45em] uppercase">
-                      TSL
-                    </div>
-                    <div className="text-lg font-light tracking-[0.25em] uppercase opacity-70">
-                      {t('home.selectClip')}
-                    </div>
-                    <div className="max-w-md text-sm text-neutral-500">
-                      Tesla cinema workspace for synchronized camera review and
-                      export.
-                    </div>
-                  </div>
+            /* Clean Empty State — no orphaned blank dashboard at bottom */
+            <div className="relative flex flex-1 flex-col select-none">
+              {items.length > 0 && (
+                <div className="flex justify-end px-4 pt-3">
+                  <WheelScanTriggerButton
+                    open={wheelScanOpen}
+                    summary={wheelScanSummary}
+                    onClick={toggleWheelScan}
+                  />
                 </div>
-                {lastFolder && items.length === 0 && (
+              )}
+
+              <div className="flex flex-1 flex-col items-center justify-center gap-6 px-6">
+                <div className="flex flex-col items-center gap-3.5 text-center">
+                  <TslMark size="lg" />
+                  <div className="text-brand-primary/85 text-[11px] font-semibold tracking-[0.42em]">
+                    TSL CINEMA
+                  </div>
+                  <h1 className="text-lg font-medium tracking-wide text-neutral-200">
+                    {t('home.selectClip')}
+                  </h1>
+                  <p className="max-w-md text-xs leading-relaxed text-neutral-500">
+                    {t('home.subtitle')}
+                  </p>
+                </div>
+
+                {items.length === 0 && (
                   <button
+                    type="button"
                     onClick={openFolder}
-                    className="mt-2 flex flex-col items-center gap-1 rounded-xl border border-white/10 bg-white/[0.03] px-6 py-3 text-neutral-500 transition-colors hover:border-white/20 hover:bg-white/[0.05] hover:text-neutral-300"
+                    className="bg-surface-panel hover:bg-surface-elevated flex flex-col items-center gap-1 rounded-xl border border-white/10 px-6 py-3 text-neutral-200 shadow-lg transition-all hover:border-white/20"
                   >
-                    <span className="text-xs tracking-wider uppercase">
+                    <span className="inline-flex items-center gap-2 text-xs font-medium">
+                      <MdFolderOpen
+                        size={16}
+                        className="text-brand-primary/90"
+                      />
                       {t('sidebar.selectFolder')}
                     </span>
-                    <span className="text-[10px] text-neutral-600">
-                      {lastFolder}
-                    </span>
+                    {lastFolder && (
+                      <span className="text-[11px] text-neutral-500">
+                        {t('home.lastOpened', { folder: lastFolder })}
+                      </span>
+                    )}
                   </button>
                 )}
-              </div>
-              <div className="px-4 pt-2 pb-4">
-                <Dashboard data={null} timeText="--" locationText="—" />
+
+                <div className="flex flex-wrap items-center justify-center gap-2 text-[11px] text-neutral-500">
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.06] bg-white/[0.02] px-3 py-1">
+                    <MdUsb size={13} className="text-neutral-400" />
+                    {t('home.guideUsb')}
+                  </span>
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.06] bg-white/[0.02] px-3 py-1">
+                    <MdFolderOpen size={13} className="text-neutral-400" />
+                    {t('home.guideDrop')}
+                  </span>
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.06] bg-white/[0.02] px-3 py-1">
+                    <MdLockOutline size={13} className="text-neutral-400" />
+                    {t('home.guidePrivacy')}
+                  </span>
+                </div>
               </div>
             </div>
           )}
         </div>
+
+        {/* Right Docked Drawer: Wheel Incident Visual Scanner */}
+        <WheelScan
+          open={wheelScanOpen}
+          onOpenChange={setWheelScanOpen}
+          items={items}
+          activeCandidateId={activeCandidateId}
+          onReview={reviewWheelCandidate}
+          onSummaryChange={setWheelScanSummary}
+        />
       </div>
     </div>
   );

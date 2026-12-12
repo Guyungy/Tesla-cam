@@ -1,11 +1,13 @@
 @import 'tailwindcss';
 
 @theme {
-  --color-brand-primary: #e82127; /* Tesla Red-ish */
-  --color-surface-base: #0a0a0a;
-  --color-surface-panel: #171717;
-  --color-surface-hover: #262626;
-  --animate-fade-in: fade-in 0.3s ease-out;
+  --color-brand-primary: #e82127; /* Tesla Crimson */
+  --color-ap-blue: #3b82f6; /* Autopilot Engagement Blue */
+  --color-surface-base: #09090b;
+  --color-surface-panel: #131316;
+  --color-surface-elevated: #1b1b20;
+  --color-surface-hover: #25252b;
+  --animate-fade-in: fade-in 0.24s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 @keyframes fade-in {

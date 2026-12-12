@@ -2,12 +2,14 @@ import clsx from 'clsx';
 import dayjs from 'dayjs';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FaFilter, FaSearch } from 'react-icons/fa';
-import { MdLocalMovies, MdSdStorage, MdSecurity } from 'react-icons/md';
+import { MdFolderOpen } from 'react-icons/md';
+import { VscClose } from 'react-icons/vsc';
 
 import { useI18n } from '../i18n';
 import type { CamClip, ClipType } from '../utils';
 import {
   clipIdentity,
+  formatEventReason,
   layoutRows,
   parseTime,
   rowIndexAt,
@@ -18,6 +20,7 @@ import { Clip } from './Clip';
 type Props = {
   items: CamClip[];
   activeClip?: CamClip;
+  currentFolder?: string | null;
   onSelect: (clip: CamClip) => void;
   onOpenFolder: () => void;
   onVisibleItemsChange?: (items: CamClip[]) => void;
@@ -34,17 +37,11 @@ type DateGroup = {
   clips: CamClip[];
 };
 
-/**
- * Row heights are declared here and enforced on the row wrappers below. The
- * layout is computed rather than measured, so any drift between these numbers
- * and the markup shows up as overlapping rows.
- */
 const HEADER_H = 28; // h-7
 const CLIP_H = 72; // p-2 (16) + h-14 thumbnail (56)
 const CLIP_GAP = 4; // gap-1
 const GROUP_GAP = 8; // mb-2
 const OVERSCAN = 6;
-/** Used for the first paint, before the viewport has been measured. */
 const FALLBACK_VIEWPORT_H = 800;
 
 type Row =
@@ -61,6 +58,7 @@ type HeaderSpan = {
 export function Sidebar({
   items,
   activeClip,
+  currentFolder,
   onSelect,
   onOpenFolder,
   onVisibleItemsChange,
@@ -111,24 +109,28 @@ export function Sidebar({
   );
 
   const filteredItems = useMemo(() => {
+    const searchLower = search.trim().toLowerCase();
     return items.filter((item) => {
       const matchType = filter === 'all' || item.type === filter;
-      const searchLower = search.toLowerCase();
+      if (!matchType) return false;
+      if (!searchLower) return true;
       const name = item.name.toLowerCase();
       const city = item.event?.city?.toLowerCase() || '';
       const street = item.event?.street?.toLowerCase() || '';
       const reason = item.event?.reason?.toLowerCase() || '';
+      const localizedReason =
+        formatEventReason(item.event?.reason, t)?.toLowerCase() || '';
       const formattedName = name.replace(/_/g, ' ').replace(/-/g, ':');
-      const matchSearch =
-        !searchLower ||
+      return (
         name.includes(searchLower) ||
         formattedName.includes(searchLower) ||
         city.includes(searchLower) ||
         street.includes(searchLower) ||
-        reason.includes(searchLower);
-      return matchType && matchSearch;
+        reason.includes(searchLower) ||
+        localizedReason.includes(searchLower)
+      );
     });
-  }, [items, filter, search]);
+  }, [items, filter, search, t]);
 
   useEffect(() => {
     onVisibleItemsChange?.(filteredItems);
@@ -170,7 +172,6 @@ export function Sidebar({
       }
     }
 
-    // Sort groups by date descending (newest first)
     return Array.from(groupMap.values()).sort((a, b) =>
       b.sortKey.localeCompare(a.sortKey),
     );
@@ -191,19 +192,13 @@ export function Sidebar({
   }, [items]);
 
   const tabs = [
-    { id: 'all', label: t('sidebar.all'), icon: MdSdStorage },
-    { id: 'recent', label: t('sidebar.recent'), icon: MdLocalMovies },
-    { id: 'sentry', label: t('sidebar.sentry'), icon: MdSecurity },
-    { id: 'saved', label: t('sidebar.saved'), icon: MdSdStorage },
+    { id: 'all', label: t('sidebar.all') },
+    { id: 'recent', label: t('sidebar.recent') },
+    { id: 'sentry', label: t('sidebar.sentry') },
+    { id: 'saved', label: t('sidebar.saved') },
   ] as const;
 
   // ── Virtualized list ──
-  // A drive can hold thousands of clips and every card carries a thumbnail,
-  // so rendering the whole filtered list means tens of thousands of DOM nodes
-  // before the user scrolls a single pixel. Date headers and clip cards have
-  // different heights, so rows are laid out once into absolute offsets and
-  // only the on-screen window (plus overscan) is mounted.
-
   const rows = useMemo<Row[]>(() => {
     const out: Row[] = [];
     for (const group of dateGroups) {
@@ -232,7 +227,6 @@ export function Sidebar({
     [rows],
   );
 
-  /** Header rows with their offsets, for the pinned date label. */
   const headerSpans = useMemo(() => {
     const out: HeaderSpan[] = [];
     rows.forEach((row, index) => {
@@ -264,8 +258,6 @@ export function Sidebar({
     };
   }, []);
 
-  // A new folder or filter reshuffles the list, so the old offset is
-  // meaningless — start from the top.
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
@@ -273,8 +265,6 @@ export function Sidebar({
     setScrollTop(0);
   }, [items, filter, search]);
 
-  // The active clip is now normally not mounted (it may be far outside the
-  // window), so keyboard clip navigation has to bring it back into view.
   useEffect(() => {
     if (!activeClip) return;
     const el = scrollRef.current;
@@ -311,68 +301,102 @@ export function Sidebar({
 
   return (
     <div
-      className="bg-surface-panel/50 relative flex flex-col border-r border-white/5 backdrop-blur-xl"
+      className="bg-surface-panel relative flex shrink-0 flex-col border-r border-white/[0.06]"
       style={{ width: sidebarWidth }}
     >
       {/* Header Area */}
-      <div className="flex flex-col gap-3 p-4 pb-2">
+      <div className="flex flex-col gap-2.5 p-3 pb-2">
+        {/* Compact Folder Source Bar */}
+        <button
+          onClick={onOpenFolder}
+          className="group flex items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-white/[0.03] px-2.5 py-1.5 text-left transition-colors hover:border-white/15 hover:bg-white/[0.06]"
+          title={currentFolder || t('sidebar.selectFolder')}
+        >
+          <span className="flex min-w-0 items-center gap-2 text-xs text-neutral-300">
+            <MdFolderOpen
+              size={15}
+              className="text-brand-primary/85 shrink-0"
+            />
+            <span className="truncate font-medium">
+              {currentFolder && items.length > 0
+                ? currentFolder
+                : t('sidebar.selectFolder')}
+            </span>
+          </span>
+          {items.length > 0 && (
+            <span className="shrink-0 rounded bg-white/[0.06] px-1.5 py-0.5 text-[10px] font-medium text-neutral-400 transition-colors group-hover:bg-white/10 group-hover:text-white">
+              {t('sidebar.switchFolder')}
+            </span>
+          )}
+        </button>
+
+        {/* Search Input with Instant Clear */}
         <div className="relative">
-          <FaSearch className="absolute top-1/2 left-3 -translate-y-1/2 text-neutral-500" />
+          <FaSearch
+            size={12}
+            className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-neutral-500"
+          />
           <input
             type="text"
             placeholder={t('sidebar.search')}
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            className="focus:ring-brand-primary/50 w-full rounded-lg bg-white/5 py-2 pr-3 pl-9 text-sm text-gray-200 ring-1 ring-transparent transition-all outline-none focus:bg-white/10"
+            className="focus:ring-brand-primary/50 w-full rounded-lg bg-white/[0.045] py-1.5 pr-7 pl-8 text-xs text-gray-200 ring-1 ring-white/[0.05] transition-all outline-none placeholder:text-neutral-500 focus:bg-white/[0.08]"
           />
-        </div>
-
-        <div className="flex gap-1 rounded-lg bg-neutral-900/50 p-1">
-          {tabs.map((tab) => (
+          {search && (
             <button
-              key={tab.id}
-              onClick={() => setFilter(tab.id as FilterType)}
-              className={clsx(
-                'flex flex-1 items-center justify-center gap-1.5 rounded py-1.5 text-xs font-medium transition-all',
-                filter === tab.id
-                  ? 'text-brand-primary bg-neutral-800 shadow-sm'
-                  : 'text-neutral-400 hover:bg-white/5 hover:text-neutral-200',
-              )}
+              type="button"
+              onClick={() => setSearch('')}
+              aria-label={t('sidebar.clearSearch')}
+              className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-0.5 text-neutral-500 transition-colors hover:text-neutral-200"
             >
-              <tab.icon size={14} />
-              {tab.label}
-              {typeCounts[tab.id] > 0 && (
-                <span
-                  className={clsx(
-                    'rounded-full px-1 text-[9px] leading-3 tabular-nums',
-                    filter === tab.id
-                      ? 'bg-brand-primary/15 text-brand-primary'
-                      : 'bg-white/10 text-neutral-500',
-                  )}
-                >
-                  {typeCounts[tab.id]}
-                </span>
-              )}
+              <VscClose size={14} />
             </button>
-          ))}
+          )}
         </div>
 
-        <button
-          onClick={onOpenFolder}
-          className="flex items-center justify-center gap-2 rounded-lg bg-white/5 py-2 text-xs font-medium text-neutral-300 transition-colors hover:bg-white/10 hover:text-white"
-        >
-          <MdSdStorage size={16} />
-          <span>{t('sidebar.selectFolder')}</span>
-        </button>
+        {/* Single-line Segmented Filter Bar — never wraps vertically */}
+        <div className="grid grid-cols-4 gap-1 rounded-lg bg-black/40 p-1 ring-1 ring-white/[0.04]">
+          {tabs.map((tab) => {
+            const active = filter === tab.id;
+            const count = typeCounts[tab.id];
+            return (
+              <button
+                key={tab.id}
+                onClick={() => setFilter(tab.id as FilterType)}
+                className={clsx(
+                  'flex min-w-0 items-center justify-center gap-1 rounded-md px-1 py-1.5 text-[11px] font-medium whitespace-nowrap transition-all',
+                  active
+                    ? 'bg-surface-elevated text-white shadow-xs ring-1 ring-white/10'
+                    : 'text-neutral-400 hover:bg-white/[0.04] hover:text-neutral-200',
+                )}
+              >
+                <span className="truncate">{tab.label}</span>
+                {count > 0 && (
+                  <span
+                    className={clsx(
+                      'rounded-full px-1 text-[9px] leading-3.5 font-semibold tabular-nums',
+                      active
+                        ? 'bg-brand-primary/20 text-brand-primary'
+                        : 'bg-white/[0.07] text-neutral-500',
+                    )}
+                  >
+                    {count}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
       </div>
 
       {/* List Area with Date Groups */}
       <div className="relative flex-1 overflow-hidden">
         <div ref={scrollRef} className="h-full overflow-y-auto px-2 pb-4">
           {rows.length === 0 ? (
-            <div className="mt-10 flex flex-col items-center gap-2 text-neutral-500">
-              <FaFilter size={24} />
-              <span className="text-sm">{t('sidebar.noResults')}</span>
+            <div className="mt-12 flex flex-col items-center gap-2 px-4 text-center text-neutral-500">
+              <FaFilter size={20} className="opacity-60" />
+              <span className="text-xs">{t('sidebar.noResults')}</span>
             </div>
           ) : (
             <div className="relative" style={{ height: totalHeight }}>
@@ -386,9 +410,9 @@ export function Sidebar({
                     style={{ top: span.top, height: span.height }}
                   >
                     {row.kind === 'header' ? (
-                      <div className="flex h-full items-center px-2 text-[10px] font-semibold tracking-widest text-neutral-500 uppercase">
-                        {row.label}
-                        <span className="ml-2 text-neutral-600">
+                      <div className="flex h-full items-center justify-between px-2 text-[10px] font-semibold tracking-wider text-neutral-500">
+                        <span>{row.label}</span>
+                        <span className="font-mono text-neutral-600 tabular-nums">
                           {row.count}
                         </span>
                       </div>
@@ -409,18 +433,19 @@ export function Sidebar({
           )}
         </div>
 
-        {/* Pinned date label — replaces the sticky header that absolute
-            positioning would otherwise defeat */}
+        {/* Pinned date label */}
         {pinnedHeader && (
-          <div className="pointer-events-none absolute inset-x-2 top-0 z-10 flex h-7 items-center bg-neutral-900/90 px-2 text-[10px] font-semibold tracking-widest text-neutral-500 uppercase backdrop-blur-sm">
-            {pinnedHeader.label}
-            <span className="ml-2 text-neutral-600">{pinnedHeader.count}</span>
+          <div className="bg-surface-panel/95 pointer-events-none absolute inset-x-2 top-0 z-10 flex h-7 items-center justify-between border-b border-white/[0.04] px-2 text-[10px] font-semibold tracking-wider text-neutral-400 backdrop-blur-md">
+            <span>{pinnedHeader.label}</span>
+            <span className="font-mono text-neutral-500 tabular-nums">
+              {pinnedHeader.count}
+            </span>
           </div>
         )}
       </div>
 
       {/* Footer Info */}
-      <div className="border-t border-white/5 p-2 text-center text-[10px] text-neutral-600">
+      <div className="border-t border-white/[0.05] px-3 py-1.5 text-center text-[10px] text-neutral-500 tabular-nums">
         {t('sidebar.clipCount', {
           total: items.length,
           shown: filteredItems.length,
@@ -434,7 +459,7 @@ export function Sidebar({
         onPointerMove={handleResizeMove}
         onPointerUp={handleResizeEnd}
       >
-        <div className="mx-auto h-full w-0.5 bg-white/20" />
+        <div className="bg-brand-primary/50 mx-auto h-full w-0.5" />
       </div>
     </div>
   );

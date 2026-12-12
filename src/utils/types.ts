@@ -104,6 +104,16 @@ export type PlayerState = {
   ended?: boolean;
 };
 
+export type CameraZoom = {
+  scale: number;
+  /** Normalized horizontal offset (-0.5..0.5 * (scale - 1)) relative to cell width */
+  panX: number;
+  /** Normalized vertical offset (-0.5..0.5 * (scale - 1)) relative to cell height */
+  panY: number;
+};
+
+export const IDENTITY_ZOOM: CameraZoom = { scale: 1, panX: 0, panY: 0 };
+
 export type SeekInfo = {
   index: number;
   seconds: number;
