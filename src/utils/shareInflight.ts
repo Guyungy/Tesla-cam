@@ -11,9 +11,9 @@
  * first caller's work instead of duplicating or blocking on it, and the key is
  * always released when the task settles (including on rejection).
  */
-export function shareInflight<T>(
-  registry: Map<string, Promise<T>>,
-  key: string,
+export function shareInflight<T, K = string>(
+  registry: Map<K, Promise<T>>,
+  key: K,
   start: () => Promise<T>,
 ): Promise<T> {
   const existing = registry.get(key);

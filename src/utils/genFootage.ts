@@ -1,10 +1,8 @@
-import dayjs from 'dayjs';
-
-import { parseTime } from './parseTime';
 import {
   probeDurationFromUrl,
   probeMp4DurationFromFile,
 } from './probeMp4Duration';
+import type { SeiWorkerResponse } from './seiWorker';
 import { isTeslaFile, mediaUrlFor } from './teslaFile';
 import type {
   CamFootage,
@@ -16,31 +14,25 @@ import type {
 
 const CONCURRENCY = 6;
 
-async function mapPool<T, R>(
+async function runPool<T>(
   items: T[],
   limit: number,
-  worker: (item: T, index: number) => Promise<R>,
+  worker: (item: T, runner: number) => Promise<void>,
+  signal?: AbortSignal,
   onProgress?: (done: number, total: number) => void,
-): Promise<R[]> {
-  const results = new Array<R>(items.length);
+): Promise<void> {
   let next = 0;
   let done = 0;
-  const total = items.length;
-
   const runners = Array.from(
-    { length: Math.min(limit, total || 1) },
-    async () => {
-      while (true) {
-        const i = next++;
-        if (i >= total) return;
-        results[i] = await worker(items[i], i);
-        done++;
-        onProgress?.(done, total);
+    { length: Math.min(limit, items.length) },
+    async (_, runner) => {
+      while (next < items.length && !signal?.aborted) {
+        await worker(items[next++], runner);
+        if (!signal?.aborted) onProgress?.(++done, items.length);
       }
     },
   );
   await Promise.all(runners);
-  return results;
 }
 
 function resolveCamName(fileName: string): CamName | undefined {
@@ -61,6 +53,7 @@ function resolveCamName(fileName: string): CamName | undefined {
 export async function genFootage(
   files: FileLike[],
   onProgress?: (current: number, total: number) => void,
+  signal?: AbortSignal,
 ): Promise<CamFootage> {
   const urls: string[] = [];
   const map: Record<string, CamSegment> = {};
@@ -88,13 +81,13 @@ export async function genFootage(
     jobs.push({ file, camName, segName, fileURL });
   }
 
-  await mapPool(
+  await runPool(
     jobs,
     CONCURRENCY,
     async (job) => {
-      let duration = await probeMp4DurationFromFile(job.file);
+      let duration = await probeMp4DurationFromFile(job.file, signal);
       if (!(duration > 0)) {
-        duration = await probeDurationFromUrl(job.fileURL);
+        duration = await probeDurationFromUrl(job.fileURL, undefined, signal);
       }
       if (duration > 0) {
         const seg = map[job.segName];
@@ -102,8 +95,8 @@ export async function genFootage(
           seg.duration = duration;
         }
       }
-      return duration;
     },
+    signal,
     onProgress,
   );
 
@@ -113,10 +106,7 @@ export async function genFootage(
   }
 
   const segments = Object.values(map);
-  segments.sort(
-    (a, b) =>
-      dayjs(parseTime(a.name)).valueOf() - dayjs(parseTime(b.name)).valueOf(),
-  );
+  segments.sort((a, b) => a.name.localeCompare(b.name));
 
   let duration = 0;
   segments.forEach((i) => {
@@ -124,7 +114,7 @@ export async function genFootage(
     duration += i.duration;
   });
 
-  return { segments, duration, urls };
+  return { segments, duration, urls, signal };
 }
 
 /** Extract one segment's SEI on a dedicated worker (off the main thread). */
@@ -133,19 +123,45 @@ function extractSegmentSEIViaWorker(
   file: FileLike,
   startSeconds: number,
   duration: number,
-  id: number,
+  signal?: AbortSignal,
 ): Promise<SEIDataPoint[]> {
   return new Promise((resolve, reject) => {
-    const onMessage = (
-      e: MessageEvent<{ id: number; points?: SEIDataPoint[]; error?: string }>,
-    ) => {
-      if (e.data.id !== id) return;
+    const cleanup = () => {
       worker.removeEventListener('message', onMessage);
-      if (e.data.error) reject(new Error(e.data.error));
-      else resolve(e.data.points ?? []);
+      worker.removeEventListener('error', onError);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const onAbort = () => {
+      cleanup();
+      resolve([]);
+    };
+    const onError = (event: ErrorEvent) => {
+      cleanup();
+      reject(new Error(event.message));
+    };
+    const onMessage = (event: MessageEvent<SeiWorkerResponse>) => {
+      cleanup();
+      if (event.data.error) reject(new Error(event.data.error));
+      else resolve(event.data.points ?? []);
     };
     worker.addEventListener('message', onMessage);
-    worker.postMessage({ id, file, startSeconds, duration });
+    worker.addEventListener('error', onError);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const source = isTeslaFile(file)
+      ? {
+          name: file.name,
+          size: file.size,
+          mime: file.type,
+          relPath: file.webkitRelativePath,
+          absPath: file.path,
+        }
+      : file;
+    try {
+      worker.postMessage({ file: source, startSeconds, duration });
+    } catch (error) {
+      cleanup();
+      reject(error);
+    }
   });
 }
 
@@ -177,74 +193,71 @@ export async function extractFootageSEI(
         !!j.file,
     );
 
-  // Path-backed files can't be structured-cloned into a worker (their read
-  // methods would be dropped), and the worker would have no way to range-read
-  // them — parse those on the main thread via the teslacam:// protocol.
-  const usesPathFiles = frontJobs.some((j) => isTeslaFile(j.file));
+  const { signal } = footage;
+  if (!frontJobs.length || signal?.aborted) return;
 
-  const WORKERS = 2;
-  let workers: Worker[] = [];
+  // Each runner owns its worker, so a slow segment cannot accumulate a
+  // backlog behind it while the other worker sits idle.
+  const workers: (Worker | undefined)[] = [];
   try {
-    workers = Array.from(
-      { length: Math.min(WORKERS, frontJobs.length || 1) },
-      () =>
-        new Worker(new URL('./seiWorker.ts', import.meta.url), {
-          type: 'module',
-        }),
-    );
-  } catch {
-    workers = [];
-  }
-
-  try {
-    if (workers.length > 0 && !usesPathFiles) {
-      let jobId = 0;
-      await mapPool(frontJobs, workers.length, async ({ seg, file }, index) => {
-        const worker = workers[index % workers.length];
-        try {
-          const points = await extractSegmentSEIViaWorker(
-            worker,
-            file,
-            seg.startSeconds,
-            seg.duration,
-            jobId++,
-          );
-          allDataPoints.push(...points);
-        } catch (e) {
-          console.warn(`SEI extraction failed for segment ${seg.name}:`, e);
-        }
-        return null;
-      });
-    } else {
-      // Fallback: parse on the main thread
-      const { extractSEIFromFile, convertToDataPoints } =
-        await import('./parseSEI');
-      await mapPool(frontJobs, 2, async ({ seg, file }) => {
-        try {
-          const rawMessages = await extractSEIFromFile(file);
-          if (rawMessages.length > 0) {
-            allDataPoints.push(
-              ...convertToDataPoints(
-                rawMessages,
-                seg.startSeconds,
-                seg.duration,
-              ),
-            );
-          }
-        } catch (e) {
-          console.warn(`SEI extraction failed for segment ${seg.name}:`, e);
-        }
-        return null;
-      });
+    for (let i = 0; i < Math.min(2, frontJobs.length); i++) {
+      try {
+        workers.push(
+          new Worker(new URL('./seiWorker.ts', import.meta.url), {
+            type: 'module',
+          }),
+        );
+      } catch {
+        break;
+      }
     }
+    await runPool(
+      frontJobs,
+      2,
+      async ({ seg, file }, runner) => {
+        const worker = workers[runner];
+        if (worker) {
+          try {
+            const points = await extractSegmentSEIViaWorker(
+              worker,
+              file,
+              seg.startSeconds,
+              seg.duration,
+              signal,
+            );
+            allDataPoints.push(...points);
+            return;
+          } catch (error) {
+            worker.terminate();
+            workers[runner] = undefined;
+            console.warn('SEI worker failed, retrying in renderer:', error);
+          }
+        }
+        try {
+          const { extractSEIFromFile, convertToDataPoints } =
+            await import('./parseSEI');
+          const raw = await extractSEIFromFile(file, signal);
+          if (raw.length)
+            allDataPoints.push(
+              ...convertToDataPoints(raw, seg.startSeconds, seg.duration),
+            );
+        } catch (error) {
+          console.warn('SEI extraction failed for segment', seg.name, error);
+        }
+      },
+      signal,
+    );
   } finally {
-    workers.forEach((w) => w.terminate());
+    workers.forEach((worker) => worker?.terminate());
   }
 
+  if (signal?.aborted) return;
   allDataPoints.sort((a, b) => a.offsetSeconds - b.offsetSeconds);
   return allDataPoints.length > 0 ? allDataPoints : undefined;
 }
 
 export function revokeFootage(footage?: CamFootage) {
-  footage?.urls.forEach((i) => URL.revokeObjectURL(i));
+  footage?.urls.forEach((url) => {
+    if (url.startsWith('blob:')) URL.revokeObjectURL(url);
+  });
 }

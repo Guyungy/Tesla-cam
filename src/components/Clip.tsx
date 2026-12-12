@@ -1,5 +1,6 @@
 import clsx from 'clsx';
 import dayjs from 'dayjs';
+import { memo } from 'react';
 
 import { useI18n } from '../i18n';
 import { type CamClip, parseTime } from '../utils';
@@ -9,10 +10,10 @@ import { Thumb } from './Thumb';
 type Props = {
   item: CamClip;
   active: boolean;
-  onClick: () => void;
+  onClick: (clip: CamClip) => void;
 };
 
-export function Clip({ item, active, onClick }: Props) {
+export const Clip = memo(function Clip({ item, active, onClick }: Props) {
   const { t } = useI18n();
   const time = dayjs(parseTime(item.name));
   const location = item.event
@@ -29,7 +30,7 @@ export function Clip({ item, active, onClick }: Props) {
           ? 'bg-brand-primary/10 ring-brand-primary/30 ring-1'
           : 'hover:bg-white/5',
       )}
-      onClick={onClick}
+      onClick={() => onClick(item)}
     >
       {/* Thumbnail — fixed 16:9 ratio; falls back to a lazily-extracted
           poster frame from the front camera when no thumb.png exists */}
@@ -39,7 +40,7 @@ export function Clip({ item, active, onClick }: Props) {
           videoFile={
             item.videos.find((v) => v.name.includes('-front')) ?? item.videos[0]
           }
-          cacheKey={item.name}
+          cacheKey={item.id}
         />
       </div>
 
@@ -60,4 +61,4 @@ export function Clip({ item, active, onClick }: Props) {
       </div>
     </button>
   );
-}
+});

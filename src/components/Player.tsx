@@ -12,7 +12,6 @@ type Props = {
   playbackRate: number;
   full?: boolean;
   className?: string;
-  label?: string;
   onChangeState?: (name: CamName, state: PlayerState) => void;
   onDoubleClick?: () => void;
 };
@@ -26,7 +25,6 @@ export function Player({
   playbackRate,
   full,
   className,
-  label,
   onChangeState,
   onDoubleClick,
 }: Props) {
@@ -102,7 +100,8 @@ export function Player({
   // Throttled time update — max ~8 updates/sec instead of 15-60
   const handleTimeUpdate = useCallback(() => {
     const now = performance.now();
-    if (now - lastUpdateRef.current < 120) return; // 120ms throttle
+    // A paused seek may have just one update. Never drop its final frame.
+    if (!videoRef.current?.paused && now - lastUpdateRef.current < 120) return;
     lastUpdateRef.current = now;
 
     if (videoRef.current) {
@@ -126,6 +125,7 @@ export function Player({
       {url ? (
         <video
           ref={videoRef}
+          crossOrigin={url.startsWith('teslacam:') ? 'anonymous' : undefined}
           src={url}
           muted
           onSeeking={syncPlaying}
@@ -134,17 +134,12 @@ export function Player({
             syncPlaybackRate();
           }}
           onTimeUpdate={handleTimeUpdate}
+          onSeeked={handleTimeUpdate}
           onEnded={() => updateState({ ended: true })}
           className="max-h-full max-w-full object-contain"
         />
       ) : (
         <div className="h-full w-full bg-black" />
-      )}
-
-      {label && (
-        <div className="pointer-events-none absolute top-1.5 left-2 rounded bg-black/60 px-1.5 py-0.5 text-[10px] font-medium tracking-wider text-white/70 uppercase">
-          {label}
-        </div>
       )}
     </div>
   );

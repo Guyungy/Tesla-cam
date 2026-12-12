@@ -85,6 +85,14 @@ export type ComposeExportRequest = {
   startSeconds: number;
   durationSeconds: number;
   segments: ComposeSegment[];
+  /** The visible stage, optional static badges, and a streamed dashboard. */
+  player?: {
+    width: number;
+    height: number;
+    videoHeight: number;
+    barHeight: number;
+    labelsPng?: ArrayBuffer;
+  };
   overlay?: ComposeOverlay;
   labels?: Partial<Record<CamName, string>>;
   /** Geometry from the renderer; falls back to legacy constants when absent. */

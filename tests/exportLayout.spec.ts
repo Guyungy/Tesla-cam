@@ -3,12 +3,54 @@
  */
 import { expect, test } from '@playwright/test';
 
+import { cameraCells, playerSize } from '../electron/playerLayout';
 import {
   EXPORT_MAX_WIDTH,
   resolveExportCanvasSize,
   resolveOverlayBarLayout,
   selectSegmentsInRange,
 } from '../src/utils/exportLayout';
+
+test('JPG and MP4 retain the player framing, including the classic 60/40 split', () => {
+  for (const view of [
+    'grid6',
+    'grid4',
+    'grid4old',
+    'front',
+    'left_pillar',
+  ] as const) {
+    const preview = cameraCells(view, 1088, 556);
+    for (const cap of [1920, 2880, 3840]) {
+      const size = playerSize(view, 1088, 556, cap, true);
+      const cells = cameraCells(view, size.width, size.videoHeight);
+      expect(size.width).toBe(cap);
+      expect(Math.abs(size.barHeight - size.scale * 77)).toBeLessThanOrEqual(1);
+      expect(size.height).toBe(size.videoHeight + size.barHeight);
+      for (const [i, cell] of cells.entries()) {
+        expect(cell.cam).toBe(preview[i].cam);
+        for (const k of ['x', 'y', 'width', 'height'] as const) {
+          expect(cell[k] % 2).toBe(0);
+          expect(Math.abs(cell[k] / size.scale - preview[i][k])).toBeLessThan(
+            2,
+          );
+        }
+      }
+    }
+    const clean = playerSize(view, 1088, 556, 3840, false);
+    expect(clean.height).toBe(clean.videoHeight);
+  }
+  expect(cameraCells('grid6', 1088, 556).map((c) => c.cam)).toEqual([
+    'left',
+    'front',
+    'right',
+    'left_pillar',
+    'back',
+    'right_pillar',
+  ]);
+  expect(cameraCells('grid4old', 100, 100).map((c) => c.height)).toEqual([
+    60, 40, 40, 40,
+  ]);
+});
 
 const SRC = { sourceWidth: 2896, sourceHeight: 1876 };
 

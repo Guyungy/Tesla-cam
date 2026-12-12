@@ -42,55 +42,69 @@ export function Home({ items, lastFolder, onOpenFolder, onDeleteClip }: Props) {
       requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
     });
 
-  // Monotonic token so a slow genFootage can't overwrite a newer clip's
-  // footage after the user has already switched away (rapid clip navigation
-  // used to leave clip=B paired with footage=A).
-  const loadTokenRef = useRef(0);
+  const clipRef = useRef<CamClip | undefined>(undefined);
+  const footageRef = useRef<CamFootage | undefined>(undefined);
+  const pendingLoad = useRef<AbortController | undefined>(undefined);
 
-  const loadClip = async (item: CamClip) => {
-    if (item === clip) return;
-    const token = ++loadTokenRef.current;
-    setClip(item);
-    revokeFootage(footage);
-    setFootage(undefined);
-    setLoadProgress({ current: 0, total: item.videos.length });
+  const releaseClip = useCallback(() => {
+    pendingLoad.current?.abort();
+    revokeFootage(footageRef.current);
+    footageRef.current = undefined;
+    clipRef.current = undefined;
+  }, []);
+  useEffect(() => releaseClip, [releaseClip]);
 
-    const res = await genFootage(item.videos, (current, total) => {
-      if (token === loadTokenRef.current) setLoadProgress({ current, total });
-    });
-    if (token !== loadTokenRef.current) {
-      // A newer loadClip superseded this one — discard the stale footage and
-      // its object URLs instead of letting it overwrite the current clip.
-      revokeFootage(res);
-      return;
-    }
-    setLoadProgress(undefined);
-    setFootage(res);
-  };
+  const loadClip = useCallback(
+    async (item: CamClip) => {
+      if (item === clipRef.current) return;
+      releaseClip();
+      const controller = new AbortController();
+      pendingLoad.current = controller;
+      const { signal } = controller;
+      clipRef.current = item;
+      setClip(item);
+      setFootage(undefined);
+      setLoadProgress({ current: 0, total: item.videos.length });
 
-  // Keep latest values in refs so global handlers stay stable
-  const clipRef = useRef(clip);
-  clipRef.current = clip;
+      const res = await genFootage(
+        item.videos,
+        (current, total) => {
+          if (!signal.aborted) setLoadProgress({ current, total });
+        },
+        signal,
+      );
+      if (signal.aborted) {
+        revokeFootage(res);
+        return;
+      }
+      footageRef.current = res;
+      setLoadProgress(undefined);
+      setFootage(res);
+    },
+    [releaseClip],
+  );
+
   const itemsRef = useRef(items);
   itemsRef.current = items;
-  const loadClipRef = useRef(loadClip);
-  loadClipRef.current = loadClip;
   const deletingRef = useRef(false);
 
   /** Select the clip `offset` positions away in sidebar order (newest first). */
-  const selectRelativeClip = useCallback((offset: number) => {
-    const list = itemsRef.current;
-    if (list.length === 0) return;
-    const cur = clipRef.current;
-    if (!cur) {
-      loadClipRef.current(list[0]);
-      return;
-    }
-    const idx = list.indexOf(cur);
-    if (idx < 0) return;
-    const next = list[idx + offset];
-    if (next) loadClipRef.current(next);
-  }, []);
+  const selectRelativeClip = useCallback(
+    (offset: number) => {
+      const list = itemsRef.current;
+      if (list.length === 0) return;
+      const cur = clipRef.current;
+      if (!cur) {
+        loadClip(list[0]);
+        return;
+      }
+      const idx = list.indexOf(cur);
+      if (idx < 0) return;
+      const next = list[idx + offset];
+      if (next) loadClip(next);
+    },
+    [loadClip],
+  );
 
   // ── Keyboard: ↑/↓ navigate clips; Delete = triage flow (delete + next) ──
   useEffect(() => {
@@ -132,7 +146,7 @@ export function Home({ items, lastFolder, onOpenFolder, onDeleteClip }: Props) {
     const deletingActiveClip = item === clip;
     if (deletingActiveClip) {
       setClip(undefined);
-      revokeFootage(footage);
+      releaseClip();
       setFootage(undefined);
       await waitForUiRelease();
     }
@@ -142,6 +156,10 @@ export function Home({ items, lastFolder, onOpenFolder, onDeleteClip }: Props) {
       item.name,
     );
     if (!result.ok) {
+      if (!result.canceled)
+        setToastMsg(
+          t('toast.deleteFailed', { error: result.error || 'unknown' }),
+        );
       if (deletingActiveClip) {
         await loadClip(item);
       }
@@ -197,7 +215,7 @@ export function Home({ items, lastFolder, onOpenFolder, onDeleteClip }: Props) {
                 <div className="flex h-full min-h-0 w-full flex-col">
                   <div className="animate-fade-in flex min-h-0 flex-1 flex-col justify-center p-4 delay-100">
                     <Viewer
-                      key={clip.name}
+                      key={clip.id}
                       clip={clip}
                       footage={footage}
                       onFootageUpdate={setFootage}
@@ -265,13 +283,7 @@ export function Home({ items, lastFolder, onOpenFolder, onDeleteClip }: Props) {
                 )}
               </div>
               <div className="px-4 pt-2 pb-4">
-                <Dashboard
-                  data={null}
-                  hasMetadata={false}
-                  timeText="--"
-                  locationText="—"
-                  variant="bar"
-                />
+                <Dashboard data={null} timeText="--" locationText="—" />
               </div>
             </div>
           )}

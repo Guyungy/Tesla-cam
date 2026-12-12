@@ -47,6 +47,7 @@ declare global {
       // Fast compose export
       exportCompose: (
         payload: ComposeExportRequest,
+        renderBar?: (offset: number) => Promise<ArrayBuffer>,
       ) => Promise<ComposeExportResult>;
       exportComposeCancel: (sessionId: string) => void;
       onExportComposeProgress?: (

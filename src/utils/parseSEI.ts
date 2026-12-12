@@ -1,5 +1,7 @@
 import type { APStatus, FileLike, GearState, SEIDataPoint } from './types';
 
+const FULL_SLICE_LIMIT = 48 * 1024 * 1024;
+
 /** Raw parsed SEI message matching the Tesla protobuf schema */
 export interface RawSEIMessage {
   version?: number;
@@ -29,19 +31,22 @@ export interface RawSEIMessage {
  */
 export async function extractSEIFromFile(
   file: FileLike,
+  signal?: AbortSignal,
 ): Promise<RawSEIMessage[]> {
   try {
-    const streamed = await extractSEIFromFileStreaming(file);
+    const streamed = await extractSEIFromFileStreaming(file, signal);
+    if (signal?.aborted) return [];
     if (streamed !== null) return streamed;
   } catch (e) {
+    if (signal?.aborted) return [];
     console.warn(
       '[SEI] Streaming extract failed, falling back to full read:',
       e,
     );
   }
-  // A path-backed file (teslacam://) must not fall back to a whole-file read —
-  // that would fetch a multi-GB clip into memory. Streaming is the only path.
-  if ((file as unknown as { url?: string }).url !== undefined) {
+  // A broken header must never trigger a multi-GB allocation. Drive reads
+  // always use ranges, including for small files.
+  if ('url' in file || file.size > FULL_SLICE_LIMIT) {
     return [];
   }
   return extractSEIFromFullBuffer(file);
@@ -67,6 +72,7 @@ async function extractSEIFromFullBuffer(
  */
 async function extractSEIFromFileStreaming(
   file: FileLike,
+  signal?: AbortSignal,
 ): Promise<RawSEIMessage[] | null> {
   const fileSize = file.size;
   if (fileSize <= 0) return [];
@@ -76,6 +82,7 @@ async function extractSEIFromFileStreaming(
   let mdatSize = 0;
 
   while (pos + 8 <= fileSize) {
+    if (signal?.aborted) return [];
     const headerBuf = await file
       .slice(pos, Math.min(pos + 16, fileSize))
       .arrayBuffer();
@@ -98,7 +105,7 @@ async function extractSEIFromFileStreaming(
     } else if (size === 0) {
       size = fileSize - pos;
     }
-    if (size < 8) break;
+    if (size < headerSize || size > fileSize - pos) break;
 
     if (type === 'mdat') {
       mdatOffset = pos + headerSize;
@@ -108,20 +115,21 @@ async function extractSEIFromFileStreaming(
     pos += size;
   }
 
+  if (signal?.aborted) return [];
   if (mdatOffset < 0 || mdatSize <= 0) return null;
 
   // For modest mdat (≤48MB) one slice is simpler and still far cheaper than full-file
   // when moov is at the end. Larger files use chunked scan.
-  const FULL_SLICE_LIMIT = 48 * 1024 * 1024;
   if (mdatSize <= FULL_SLICE_LIMIT) {
     const buf = await file
       .slice(mdatOffset, mdatOffset + mdatSize)
       .arrayBuffer();
+    if (signal?.aborted) return [];
     const data = new Uint8Array(buf);
     return parseMdatNals(data, 0, data.length);
   }
 
-  return parseMdatNalsChunked(file, mdatOffset, mdatSize);
+  return parseMdatNalsChunked(file, mdatOffset, mdatSize, signal);
 }
 
 function parseMdatNals(
@@ -165,6 +173,7 @@ async function parseMdatNalsChunked(
   file: FileLike,
   mdatOffset: number,
   mdatSize: number,
+  signal?: AbortSignal,
 ): Promise<RawSEIMessage[]> {
   const CHUNK = 4 * 1024 * 1024;
   const messages: RawSEIMessage[] = [];
@@ -173,6 +182,7 @@ async function parseMdatNalsChunked(
   let carry = new Uint8Array(0);
 
   while (filePos < mdatEnd || carry.length > 0) {
+    if (signal?.aborted) return [];
     if (carry.length < 4 && filePos < mdatEnd) {
       const take = Math.min(CHUNK, mdatEnd - filePos);
       const next = new Uint8Array(
@@ -443,6 +453,7 @@ function findMdatBox(
     let headerSize = 8;
     if (size === 1) {
       // 64-bit extended size
+      if (pos + 16 > fileSize) return null;
       const high = view.getUint32(pos + 8);
       const low = view.getUint32(pos + 12);
       size = Number((BigInt(high) << 32n) | BigInt(low));
@@ -451,6 +462,7 @@ function findMdatBox(
       size = fileSize - pos;
     }
 
+    if (size < headerSize || size > fileSize - pos) return null;
     if (type === 'mdat') {
       return { offset: pos + headerSize, size: size - headerSize };
     }

@@ -1,6 +1,13 @@
 import clsx from 'clsx';
 import dayjs from 'dayjs';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   IoPause,
   IoPlay,
@@ -10,6 +17,11 @@ import {
 } from 'react-icons/io5';
 import { MdPictureInPicture, MdReplay } from 'react-icons/md';
 
+import {
+  cameraCells,
+  type PlayerSize,
+  playerSize,
+} from '../../electron/playerLayout';
 import { type TranslationKey, useI18n } from '../i18n';
 import {
   calcEventSeconds,
@@ -19,12 +31,11 @@ import {
   type CamName,
   type DeleteResult,
   deleteResultToast,
+  EXPORT_MAX_WIDTH,
   formatDuration,
   genAllMapLinks,
   parseTime,
   type PlayerState,
-  resolveExportCanvasSize,
-  resolveOverlayBarLayout,
   type SeekInfo,
   type ViewType,
 } from '../utils';
@@ -38,6 +49,11 @@ import { Toast } from './Toast';
 import { TrackMap } from './TrackMap';
 import { useAppSettings } from './useAppSettings';
 import { useExportSettings } from './useExportSettings';
+import {
+  canvasContext,
+  drawExportBar,
+  drawLabels,
+} from './viewer/playerGraphics';
 import { useSeiTelemetry } from './viewer/useSeiTelemetry';
 import { useVideoExport } from './viewer/useVideoExport';
 
@@ -50,9 +66,6 @@ type Props = {
   /** Fired once when playback reaches the end of the whole clip */
   onClipEnded?: () => void;
 };
-
-const TESLA_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 50 50"><path d="M40 2L10 2C9.445 2 9 2.449 9 3L9 47C9 47.551 9.445 48 10 48L40 48C40.555 48 41 47.551 41 47L41 3C41 2.449 40.555 2 40 2ZM23.137 10.094C24.375 10.063 25.625 10.063 26.867 10.094C30.074 10.176 33.285 10.515 36.309 11.539L35.633 12.531C33.074 11.633 30.035 11.199 26.828 11.105C25.617 11.066 24.383 11.066 23.172 11.105C19.965 11.199 16.93 11.633 14.367 12.531L13.695 11.539C16.719 10.515 19.926 10.176 23.137 10.094ZM17.086 37.078C17.02 37.359 16.793 37.594 16.484 37.715L15.547 37.715L15.492 37.738L15.492 40.27L14.906 40.27L14.906 37.738L14.859 37.715L13.922 37.715C13.613 37.594 13.387 37.359 13.32 37.078L13.32 37.074L17.086 37.074ZM21.34 40.266L19.113 40.266C18.801 40.141 18.57 39.906 18.508 39.625L21.941 39.625C21.879 39.906 21.652 40.141 21.34 40.266ZM21.34 38.965L19.113 38.965C18.801 38.844 18.57 38.605 18.508 38.328L21.941 38.328C21.879 38.605 21.652 38.844 21.34 38.965ZM21.34 37.727L19.113 37.727C18.801 37.602 18.57 37.367 18.508 37.086L21.941 37.086C21.879 37.367 21.652 37.602 21.34 37.727ZM26.867 40.27L23.617 40.27L23.629 40.246C23.691 39.965 23.918 39.75 24.223 39.625L26.289 39.625L26.289 38.965L23.617 38.965L23.617 37.078L26.852 37.078C26.785 37.359 26.559 37.609 26.25 37.703L24.191 37.703L24.191 38.336L26.867 38.336ZM31.16 40.246L28.523 40.238L28.523 37.078L29.102 37.074L29.098 39.617L31.668 39.617C31.605 39.883 31.449 40.113 31.16 40.246ZM28.453 13.633L25 32.164L21.547 13.633C19.699 13.633 17.781 13.918 17.73 15.277C16.863 15.059 15.281 14.074 14.918 13.383C17.555 12.316 21.902 12.176 23.789 12.246L25 13.8L26.211 12.246C28.098 12.176 32.449 12.316 35.086 13.383C34.719 14.074 33.137 15.059 32.266 15.277C32.219 13.918 30.297 13.633 28.453 13.633ZM36.602 40.258L36.027 40.258L36.027 38.969L33.934 38.969L33.934 40.258L33.355 40.258L33.355 38.32L36.602 38.324ZM36.086 37.711L33.859 37.711C33.547 37.586 33.305 37.363 33.246 37.082L36.68 37.082C36.617 37.363 36.398 37.586 36.086 37.711Z" fill="white"/></svg>`;
-const TESLA_ICON_DATA_URL = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(TESLA_ICON_SVG)}`;
 
 /** All 6 camera names */
 const ALL_CAMS: CamName[] = [
@@ -70,17 +83,7 @@ function errText(e: unknown): string {
   return String(e);
 }
 
-/** Display labels for camera names (UI) */
-const CAM_LABELS: Record<CamName, string> = {
-  front: 'Front',
-  back: 'Back',
-  left: 'Left',
-  right: 'Right',
-  left_pillar: 'L-Pillar',
-  right_pillar: 'R-Pillar',
-};
-
-/** i18n keys for camera name overlays on export canvas */
+/** Shared camera labels for the stage and exports */
 const CAM_I18N_KEYS: Record<CamName, TranslationKey> = {
   front: 'cam.front',
   back: 'cam.back',
@@ -204,38 +207,10 @@ export function Viewer({
   const eventSeconds = calcEventSeconds(clip, footage);
 
   // ── SEI telemetry (lazy extraction + playhead sample + drive windows) ──
-  const {
-    seiSeries,
-    hasRealMetadata,
-    currentSEI,
-    buildDriveWindows,
-    incidentMarks,
-  } = useSeiTelemetry({ clip, footage, onFootageUpdate, clipPlayedSeconds });
-  const hasMetadata = hasRealMetadata;
-
-  // ── Overlay ref for drawFrame (avoids stale closure) ──
-  const overlayRef = useRef({
-    time: formatTime,
-    location: locationText,
-    sei: currentSEI,
-    settings: exportSettings,
-    t,
-  });
-  const teslaIconRef = useRef<HTMLImageElement | null>(null);
-  useEffect(() => {
-    overlayRef.current = {
-      time: formatTime,
-      location: locationText,
-      sei: currentSEI,
-      settings: exportSettings,
-      t,
-    };
-  }, [formatTime, locationText, currentSEI, exportSettings, t]);
-  useEffect(() => {
-    const image = new Image();
-    image.src = TESLA_ICON_DATA_URL;
-    teslaIconRef.current = image;
-  }, []);
+  const { seiSeries, hasRealMetadata, currentSEI, sampleAt, incidentMarks } =
+    useSeiTelemetry({ clip, footage, onFootageUpdate, clipPlayedSeconds });
+  const stageRef = useRef<HTMLDivElement>(null);
+  const labelsRef = useRef<HTMLCanvasElement>(null);
 
   // ── Controls ──
   const [playing, setPlaying] = useState(true);
@@ -390,20 +365,6 @@ export function Viewer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [viewType]);
 
-  // Determine which cameras are visible in current layout
-  const visibleCams: CamName[] = useMemo(() => {
-    switch (viewType) {
-      case 'grid6':
-        return ALL_CAMS;
-      case 'grid4':
-        return ['front', 'back', 'left', 'right'];
-      case 'grid4old':
-        return ['front', 'back', 'left', 'right'];
-      default:
-        return [viewType as CamName];
-    }
-  }, [viewType]);
-
   const isSingleView = !viewType.startsWith('grid');
 
   // Filter layout options based on available cameras
@@ -433,346 +394,100 @@ export function Viewer({
   const closeToast = useCallback(() => setToastMsg(null), []);
   const [deleting, setDeleting] = useState(false);
 
-  // ── drawFrame (supports all layouts) ──
-  const drawFrame = useCallback(
-    (
-      ctx: CanvasRenderingContext2D,
-      width: number,
-      height: number,
-      layout: ViewType,
-      videoHeight?: number,
-    ) => {
-      // videoHeight = area for video grid; remaining = bottom info bar
-      const vH = videoHeight ?? height;
-
-      /**
-       * Draw a video into a cell while preserving its native aspect ratio
-       * (like CSS object-contain). The cell background is already black.
-       */
-      const drawVideo = (
-        video: HTMLVideoElement | null,
-        cx: number,
-        cy: number,
-        cw: number,
-        ch: number,
-      ) => {
-        if (!video || video.readyState < 2) return;
-        const vw = video.videoWidth;
-        const vh = video.videoHeight;
-        if (!vw || !vh) return;
-
-        const videoAR = vw / vh;
-        const cellAR = cw / ch;
-
-        let dw: number, dh: number;
-        if (videoAR > cellAR) {
-          // Video is wider than cell → fit to width, letterbox top/bottom
-          dw = cw;
-          dh = cw / videoAR;
-        } else {
-          // Video is taller than cell → fit to height, pillarbox left/right
-          dh = ch;
-          dw = ch * videoAR;
-        }
-
-        const dx = cx + (cw - dw) / 2;
-        const dy = cy + (ch - dh) / 2;
-        ctx.drawImage(video, dx, dy, dw, dh);
-      };
-
-      ctx.fillStyle = 'black';
-      ctx.fillRect(0, 0, width, height);
-
-      switch (layout) {
-        case 'grid6': {
-          const cellW = width / 3;
-          const cellH = vH / 2;
-          // Row 1: left, front, right
-          drawVideo(leftRef.current, 0, 0, cellW, cellH);
-          drawVideo(frontRef.current, cellW, 0, cellW, cellH);
-          drawVideo(rightRef.current, cellW * 2, 0, cellW, cellH);
-          // Row 2: left_pillar, back, right_pillar
-          drawVideo(leftPillarRef.current, 0, cellH, cellW, cellH);
-          drawVideo(backRef.current, cellW, cellH, cellW, cellH);
-          drawVideo(rightPillarRef.current, cellW * 2, cellH, cellW, cellH);
-          break;
-        }
-        case 'grid4': {
-          const halfW = width / 2;
-          const halfH = vH / 2;
-          drawVideo(frontRef.current, 0, 0, halfW, halfH);
-          drawVideo(backRef.current, halfW, 0, halfW, halfH);
-          drawVideo(leftRef.current, 0, halfH, halfW, halfH);
-          drawVideo(rightRef.current, halfW, halfH, halfW, halfH);
-          break;
-        }
-        case 'grid4old': {
-          // Legacy: front on top (full width), 3 below
-          const topH = vH * 0.6;
-          const botH = vH - topH;
-          const thirdW = width / 3;
-          drawVideo(frontRef.current, 0, 0, width, topH);
-          drawVideo(leftRef.current, 0, topH, thirdW, botH);
-          drawVideo(backRef.current, thirdW, topH, thirdW, botH);
-          drawVideo(rightRef.current, thirdW * 2, topH, thirdW, botH);
-          break;
-        }
-        default: {
-          // Single camera
-          const singleRef = refMap[layout as CamName];
-          drawVideo(singleRef?.current ?? null, 0, 0, width, vH);
-        }
-      }
-
-      // ── Camera labels overlay (on each cell) ──
-      const { t: tFn } = overlayRef.current;
-      const scale = width / 1280;
-      const labelFontSize = Math.max(11, Math.round(14 * scale));
-      const labelPad = Math.round(8 * scale);
-      ctx.font = `500 ${labelFontSize}px "Inter", "SF Pro Display", "Segoe UI", sans-serif`;
-
-      const drawCamLabel = (
-        cam: CamName,
-        x: number,
-        y: number,
-        w: number,
-        h: number,
-      ) => {
-        const label = tFn(CAM_I18N_KEYS[cam]);
-        ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
-        const tw = ctx.measureText(label).width;
-        const lx = x + w - tw - labelPad * 2;
-        const ly = y + h - labelFontSize - labelPad * 1.5;
-        ctx.fillRect(lx, ly, tw + labelPad * 2, labelFontSize + labelPad * 1.5);
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
-        ctx.fillText(label, lx + labelPad, ly + labelFontSize + labelPad * 0.3);
-      };
-
-      // Draw camera labels based on layout
-      switch (layout) {
-        case 'grid6': {
-          const cellW = width / 3,
-            cellH = vH / 2;
-          drawCamLabel('left', 0, 0, cellW, cellH);
-          drawCamLabel('front', cellW, 0, cellW, cellH);
-          drawCamLabel('right', cellW * 2, 0, cellW, cellH);
-          drawCamLabel('left_pillar', 0, cellH, cellW, cellH);
-          drawCamLabel('back', cellW, cellH, cellW, cellH);
-          drawCamLabel('right_pillar', cellW * 2, cellH, cellW, cellH);
-          break;
-        }
-        case 'grid4': {
-          const halfW = width / 2,
-            halfH = vH / 2;
-          drawCamLabel('front', 0, 0, halfW, halfH);
-          drawCamLabel('back', halfW, 0, halfW, halfH);
-          drawCamLabel('left', 0, halfH, halfW, halfH);
-          drawCamLabel('right', halfW, halfH, halfW, halfH);
-          break;
-        }
-        case 'grid4old': {
-          const topH = vH * 0.6,
-            botH = vH - topH;
-          const thirdW = width / 3;
-          drawCamLabel('front', 0, 0, width, topH);
-          drawCamLabel('left', 0, topH, thirdW, botH);
-          drawCamLabel('back', thirdW, topH, thirdW, botH);
-          drawCamLabel('right', thirdW * 2, topH, thirdW, botH);
-          break;
-        }
-        default:
-          drawCamLabel(layout as CamName, 0, 0, width, vH);
-      }
-
-      // ── Driving data overlay (top) ──
-      const { settings, sei } = overlayRef.current;
-      if (settings.showDriveData && sei) {
-        const topBarH = Math.round(50 * scale);
-        const tp = Math.round(12 * scale);
-        ctx.fillStyle = 'rgba(0, 0, 0, 0.6)';
-        ctx.fillRect(0, 0, width, topBarH);
-
-        // Speed (large, centered)
-        const speedVal = sei.speedKph != null ? Math.round(sei.speedKph) : '--';
-        const speedColor =
-          sei.speedKph != null
-            ? sei.speedKph > 120
-              ? '#ef4444'
-              : sei.speedKph > 80
-                ? '#eab308'
-                : '#22c55e'
-            : '#a3a3a3';
-        const speedSize = Math.max(24, Math.round(36 * scale));
-        ctx.font = `bold ${speedSize}px "Inter", "SF Pro Display", "Segoe UI", sans-serif`;
-        ctx.fillStyle = speedColor;
-        const speedText = `${speedVal}`;
-        const speedW = ctx.measureText(speedText).width;
-        ctx.fillText(
-          speedText,
-          (width - speedW) / 2,
-          topBarH / 2 + speedSize * 0.35,
-        );
-
-        // Unit
-        const unitSize = Math.max(10, Math.round(12 * scale));
-        ctx.font = `500 ${unitSize}px "Inter", "SF Pro Display", "Segoe UI", sans-serif`;
-        ctx.fillStyle = '#737373';
-        ctx.fillText(
-          'km/h',
-          (width - speedW) / 2 + speedW + tp,
-          topBarH / 2 + unitSize * 0.3,
-        );
-
-        // Gear (left side)
-        const gearSize = Math.max(16, Math.round(22 * scale));
-        ctx.font = `bold ${gearSize}px "Inter", "SF Pro Display", "Segoe UI", sans-serif`;
-        const gearColors: Record<string, string> = {
-          D: '#22c55e',
-          R: '#ef4444',
-          N: '#eab308',
-          P: '#737373',
-        };
-        ctx.fillStyle = gearColors[sei.gear] || '#737373';
-        ctx.fillText(sei.gear, tp * 2, topBarH / 2 + gearSize * 0.3);
-
-        // AP status (right side)
-        if (sei.apStatus && sei.apStatus !== 'UNKNOWN') {
-          const apSize = Math.max(10, Math.round(12 * scale));
-          ctx.font = `600 ${apSize}px "Inter", "SF Pro Display", "Segoe UI", sans-serif`;
-          const apColors: Record<string, string> = {
-            AP: '#3b82f6',
-            FSD: '#6366f1',
-            STANDBY: '#eab308',
-            OFF: '#737373',
-          };
-          ctx.fillStyle = apColors[sei.apStatus] || '#737373';
-          const apText = sei.apStatus;
-          const apW = ctx.measureText(apText).width;
-          ctx.fillText(
-            apText,
-            width - tp * 2 - apW,
-            topBarH / 2 + apSize * 0.3,
-          );
-        }
-      }
-
-      // ── Bottom info bar (polished design) ──
-      const barHeight = height - vH;
-      if (barHeight > 0) {
-        const { time, location, settings: sett } = overlayRef.current;
-        const barY = vH;
-
-        // Gradient bar background
-        const grad = ctx.createLinearGradient(0, barY, 0, height);
-        grad.addColorStop(0, '#111111');
-        grad.addColorStop(1, '#0a0a0a');
-        ctx.fillStyle = grad;
-        ctx.fillRect(0, barY, width, barHeight);
-
-        // Top accent line
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.1)';
-        ctx.fillRect(0, barY, width, 1);
-
-        // Metrics come from the same helper that sized the bar, so the stack
-        // (padding · brand · gap · timestamp · padding) always fits inside it.
-        const { padding, brandSize, titleSize, subSize, gap, iconSize } =
-          resolveOverlayBarLayout(scale);
-        const hPad = Math.round(22 * scale);
-        const leftTextX = hPad + iconSize + Math.round(16 * scale);
-        const brandY = barY + padding;
-        const titleTop = brandY + brandSize + gap;
-
-        const iconImage = teslaIconRef.current;
-        if (iconImage?.complete) {
-          const iconX = hPad;
-          const iconY = barY + (barHeight - iconSize) / 2;
-          ctx.fillStyle = 'rgba(225, 29, 72, 0.12)';
-          ctx.fillRect(
-            iconX - Math.round(8 * scale),
-            iconY - Math.round(6 * scale),
-            iconSize + Math.round(16 * scale),
-            iconSize + Math.round(12 * scale),
-          );
-          ctx.drawImage(iconImage, iconX, iconY, iconSize, iconSize);
-        }
-
-        ctx.textBaseline = 'top';
-
-        if (sett.showTime) {
-          ctx.fillStyle = '#fb7185';
-          ctx.font = `700 ${brandSize}px "Aptos", "Segoe UI Variable Display", "Segoe UI", sans-serif`;
-          ctx.fillText('TESLA CINEMA', leftTextX, brandY);
-
-          ctx.fillStyle = '#fafafa';
-          ctx.font = `700 ${titleSize}px "Aptos Display", "Segoe UI Variable Display", "Segoe UI", sans-serif`;
-          ctx.fillText(time, leftTextX, titleTop);
-        }
-
-        if (sett.showLocation) {
-          ctx.font = `500 ${subSize}px "Aptos", "Segoe UI Variable Text", "Segoe UI", sans-serif`;
-          const locWidth = ctx.measureText(location).width;
-          const accentW = Math.max(3, Math.round(4 * scale));
-          const accentH = Math.max(18, Math.round(22 * scale));
-          const locX = width - hPad - locWidth;
-          const locY = barY + (barHeight - subSize) / 2 + Math.round(1 * scale);
-          const accentX = locX - Math.round(16 * scale);
-          const accentY = barY + (barHeight - accentH) / 2;
-
-          ctx.fillStyle = '#ef4444';
-          ctx.fillRect(accentX, accentY, accentW, accentH);
-
-          ctx.fillStyle = '#d4d4d8';
-          ctx.fillText(location, locX, locY);
-        }
-
-        ctx.textBaseline = 'alphabetic';
-      }
-    },
-    [refMap, overlayRef],
-  );
-
-  /**
-   * Resolve export canvas size. Grid layouts are capped at 4K wide instead of
-   * multiplying the native source size (6-grid from 2896x1876 footage was
-   * allocating 8688x3812 — 33 MP, ~1 s per JPEG encode). Geometry and the
-   * bottom-bar height live in resolveExportCanvasSize so they stay in sync
-   * with drawFrame and are covered by tests.
-   */
-  const resolveCanvasSize = useCallback(
-    (maxWidth?: number) => {
-      const visibleVideoRefs = visibleCams
-        .map((cam) => refMap[cam]?.current)
-        .filter(
-          (video): video is HTMLVideoElement =>
-            !!video?.videoWidth && !!video?.videoHeight,
-        );
-      const baseVideo =
-        visibleVideoRefs[0] || frontRef.current || backRef.current;
-
-      return resolveExportCanvasSize({
-        viewType,
-        sourceWidth: baseVideo?.videoWidth || 1280,
-        sourceHeight: baseVideo?.videoHeight || 720,
-        maxWidth,
-      });
-    },
-    [viewType, refMap, visibleCams],
-  );
-
-  // ── Video Export (compose fast path + canvas fallback) ──
-  const setOverlayTimeLocation = useCallback(
-    (time: string, location: string) => {
-      overlayRef.current = { ...overlayRef.current, time, location };
-    },
-    [],
-  );
-
   const localizedCamLabels = useMemo(
     () =>
       Object.fromEntries(
         ALL_CAMS.map((cam) => [cam, t(CAM_I18N_KEYS[cam])]),
       ) as Record<CamName, string>,
     [t],
+  );
+
+  const cells = useMemo(() => cameraCells(viewType, 100, 100), [viewType]);
+  useLayoutEffect(() => {
+    const canvas = labelsRef.current;
+    if (!canvas) return;
+    const paint = () => {
+      const scale = window.devicePixelRatio;
+      canvas.width = Math.round(canvas.clientWidth * scale);
+      canvas.height = Math.round(canvas.clientHeight * scale);
+      const ctx = canvas.getContext('2d');
+      if (ctx) drawLabels(ctx, viewType, localizedCamLabels, scale);
+    };
+    const observer = new ResizeObserver(paint);
+    observer.observe(canvas);
+    paint();
+    return () => observer.disconnect();
+  }, [viewType, localizedCamLabels]);
+
+  const resolveCanvasSize = useCallback(
+    (maxWidth = EXPORT_MAX_WIDTH) => {
+      const rect = stageRef.current?.getBoundingClientRect();
+      if (!rect?.width || !rect.height)
+        throw new Error('Player is not visible');
+      const { showTime, showDriveData, showLocation } = exportSettings;
+      return playerSize(
+        viewType,
+        rect.width,
+        rect.height,
+        maxWidth,
+        showTime || showDriveData || showLocation,
+      );
+    },
+    [viewType, exportSettings],
+  );
+
+  const frameAt = useCallback(
+    (seconds: number) => {
+      const info = calcSeekInfo(footage, seconds);
+      return {
+        timeText:
+          exportSettings.showTime && info
+            ? dayjs(parseTime(footage.segments[info.index].name))
+                .add(info.seconds, 'second')
+                .format(timestampFmt)
+            : undefined,
+        locationText: exportSettings.showLocation ? locationText : undefined,
+        data: exportSettings.showDriveData ? sampleAt(seconds) : null,
+        showDriveData: exportSettings.showDriveData,
+      };
+    },
+    [exportSettings, footage, locationText, sampleAt, timestampFmt],
+  );
+
+  const drawFrame = useCallback(
+    (ctx: CanvasRenderingContext2D, size: PlayerSize, seconds: number) => {
+      const { width, videoHeight, scale } = size;
+      ctx.fillStyle = 'black';
+      ctx.fillRect(0, 0, width, videoHeight);
+      for (const cell of cameraCells(viewType, width, videoHeight)) {
+        const video = refMap[cell.cam].current;
+        if (
+          !video ||
+          video.readyState < 2 ||
+          !video.videoWidth ||
+          !video.videoHeight
+        )
+          continue;
+        const fit = Math.min(
+          cell.width / video.videoWidth,
+          cell.height / video.videoHeight,
+        );
+        const w = video.videoWidth * fit,
+          h = video.videoHeight * fit;
+        ctx.drawImage(
+          video,
+          cell.x + (cell.width - w) / 2,
+          cell.y + (cell.height - h) / 2,
+          w,
+          h,
+        );
+      }
+      if (viewType.startsWith('grid')) {
+        drawLabels(ctx, viewType, localizedCamLabels, scale, videoHeight);
+      }
+      drawExportBar(ctx, size, frameAt(seconds));
+    },
+    [viewType, refMap, localizedCamLabels, frameAt],
   );
 
   const {
@@ -804,12 +519,8 @@ export function Viewer({
     setSegmentIndex,
     drawFrame,
     resolveCanvasSize,
-    setOverlayTimeLocation,
-    locationText,
-    formatTime,
-    timestampFmt,
+    frameAt,
     camLabels: localizedCamLabels,
-    buildDriveWindows,
     exportSettings,
     t,
     setToastMsg,
@@ -881,15 +592,10 @@ export function Viewer({
   // ── Screenshots ──
   const exportScreenshot = useCallback(async () => {
     try {
-      const { width, height, videoHeight } = resolveCanvasSize();
-      const canvas = document.createElement('canvas');
-      canvas.width = width;
-      canvas.height = height;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) throw new Error('Failed to get canvas context');
-      drawFrame(ctx, width, height, viewType, videoHeight);
-
-      canvas.toBlob(
+      const size = resolveCanvasSize();
+      const ctx = canvasContext(size.width, size.height);
+      drawFrame(ctx, size, clipPlayedSeconds);
+      ctx.canvas.toBlob(
         async (blob) => {
           if (!blob) return;
           try {
@@ -915,7 +621,7 @@ export function Viewer({
       console.error('Screenshot failed', error);
       setToastMsg(t('toast.screenshotFailed', { error: errText(error) }));
     }
-  }, [clip.name, drawFrame, resolveCanvasSize, viewType, t]);
+  }, [clip.name, drawFrame, resolveCanvasSize, viewType, t, clipPlayedSeconds]);
 
   const deleteClip = useCallback(async () => {
     if (!onDelete || deleting || exporting) return;
@@ -983,23 +689,9 @@ export function Viewer({
     return genAllMapLinks(clip.event);
   }, [clip.event]);
 
-  // ── Grid CSS class ──
-  const gridClass = useMemo(() => {
-    switch (viewType) {
-      case 'grid6':
-        return 'grid grid-cols-3 grid-rows-2';
-      case 'grid4':
-        return 'grid grid-cols-2 grid-rows-2';
-      case 'grid4old':
-        return 'flex flex-col';
-      default:
-        return 'flex items-center justify-center';
-    }
-  }, [viewType]);
-
   // ── Render helpers for each layout ──
   const renderPlayer = useCallback(
-    (cam: CamName, extraClass?: string) => (
+    (cam: CamName) => (
       <Player
         key={cam}
         videoRef={refMap[cam]}
@@ -1007,8 +699,6 @@ export function Viewer({
         playing={playing}
         playbackRate={playbackRate}
         full={isSingleView && viewType === cam}
-        className={extraClass}
-        label={isSingleView ? undefined : CAM_LABELS[cam]}
         onChangeState={handleChangeState}
         unique={cam}
         index={segmentIndex}
@@ -1093,76 +783,53 @@ export function Viewer({
         {/* GPS track panel (renders only when the clip has GPS data) */}
         <TrackMap data={seiSeries} playedSeconds={clipPlayedSeconds} />
 
-        {/* Video Grid */}
-        <div className={clsx('h-full w-full', gridClass)}>
-          {viewType === 'grid6' && (
-            <>
-              {renderPlayer('left', 'border-r border-b border-white/5')}
-              {renderPlayer('front', 'border-r border-b border-white/5')}
-              {renderPlayer('right', 'border-b border-white/5')}
-              {renderPlayer('left_pillar', 'border-r border-white/5')}
-              {renderPlayer('back', 'border-r border-white/5')}
-              {renderPlayer('right_pillar')}
-            </>
+        <div ref={stageRef} className="absolute inset-0">
+          {cells.map(({ cam, x, y, width, height }) => (
+            <div
+              key={cam}
+              className="absolute"
+              style={{
+                left: x + '%',
+                top: y + '%',
+                width: width + '%',
+                height: height + '%',
+              }}
+            >
+              {renderPlayer(cam)}
+            </div>
+          ))}
+          {!isSingleView && (
+            <canvas
+              ref={labelsRef}
+              className="pointer-events-none absolute inset-0 h-full w-full"
+            />
           )}
-
-          {viewType === 'grid4' && (
-            <>
-              {renderPlayer('front', 'border-r border-b border-white/5')}
-              {renderPlayer('back', 'border-b border-white/5')}
-              {renderPlayer('left', 'border-r border-white/5')}
-              {renderPlayer('right')}
-            </>
-          )}
-
-          {viewType === 'grid4old' && (
-            <>
-              {/* Top: front camera — takes 60% height, full width */}
-              <div className="relative h-[60%] w-full border-b border-white/5">
-                {renderPlayer('front')}
-              </div>
-              {/* Bottom: 3 cameras side by side — takes 40% height */}
-              <div className="flex h-[40%] w-full">
-                <div className="relative h-full w-1/3 border-r border-white/5">
-                  {renderPlayer('left')}
-                </div>
-                <div className="relative h-full w-1/3 border-r border-white/5">
-                  {renderPlayer('back')}
-                </div>
-                <div className="relative h-full w-1/3">
-                  {renderPlayer('right')}
-                </div>
-              </div>
-            </>
-          )}
-
-          {isSingleView && renderPlayer(viewType as CamName)}
         </div>
 
         {/* Hidden players for cameras not in current layout (keep them mounted for sync) */}
         <div className="hidden">
-          {ALL_CAMS.filter((c) => !visibleCams.includes(c)).map((cam) => (
-            <Player
-              key={`hidden-${cam}`}
-              videoRef={refMap[cam]}
-              url={segment[cam]}
-              playing={playing}
-              playbackRate={playbackRate}
-              onChangeState={handleChangeState}
-              unique={cam}
-              index={segmentIndex}
-            />
-          ))}
+          {ALL_CAMS.filter((c) => !cells.some((cell) => cell.cam === c)).map(
+            (cam) => (
+              <Player
+                key={`hidden-${cam}`}
+                videoRef={refMap[cam]}
+                url={segment[cam]}
+                playing={playing}
+                playbackRate={playbackRate}
+                onChangeState={handleChangeState}
+                unique={cam}
+                index={segmentIndex}
+              />
+            ),
+          )}
         </div>
       </div>
 
       {/* Driving telemetry strip */}
       <Dashboard
         data={currentSEI}
-        hasMetadata={hasMetadata}
         timeText={formatTime}
         locationText={locationText}
-        variant="bar"
       />
 
       {/* View Switcher */}

@@ -70,7 +70,10 @@ export function App() {
   const [drives, setDrives] = useState<TeslaDrive[]>([]);
   const clipsRef = useRef(clips);
   clipsRef.current = clips;
-  const importedRootsRef = useRef(new Set<string>());
+  const activeDrive = useRef<string | undefined>(undefined);
+  const [libraryId, setLibraryId] = useState(0);
+  const importing = useRef<{ root?: string } | null>(null);
+  const openFolder = useCallback(() => inputEl.current?.click(), []);
 
   useEffect(() => {
     if (inputEl.current) {
@@ -80,22 +83,24 @@ export function App() {
   }, []);
 
   const loadClips = useCallback(
-    async (files: FileList | FileLike[], folderName?: string) => {
-      if (
-        !files ||
-        (Array.isArray(files) ? files.length === 0 : files.length === 0)
-      )
-        return;
-
-      const name =
-        folderName ||
-        (Array.isArray(files)
-          ? files[0]?.webkitRelativePath?.split('/')[0]
-          : files[0]?.webkitRelativePath?.split('/')[0]) ||
-        'Unknown';
-
-      const newClips = await genClips(files);
-      if (newClips.length) {
+    async (
+      source: FileLike[] | Promise<FileLike[]>,
+      folderName?: string,
+      root?: string,
+    ) => {
+      // Reserve the selection before awaiting a directory walk. A slow
+      // auto-import must never overwrite a newer manual selection.
+      const token = { root };
+      importing.current = token;
+      try {
+        const files = await source;
+        if (!files.length || token !== importing.current) return;
+        const name =
+          folderName || files[0].webkitRelativePath?.split('/')[0] || 'Unknown';
+        const newClips = await genClips(files);
+        if (!newClips.length || token !== importing.current) return;
+        activeDrive.current = root;
+        setLibraryId((id) => id + 1);
         setClips(newClips);
         setLastFolder(name);
         try {
@@ -103,33 +108,22 @@ export function App() {
         } catch {
           /* localStorage unavailable — non-fatal */
         }
-      } else {
-        console.warn('No clips found');
+      } catch (error) {
+        console.warn('Failed to import clips:', error);
+      } finally {
+        if (token === importing.current) importing.current = null;
       }
     },
     [],
   );
 
-  // Auto-import a detected drive: wrap its files as TeslaFiles and load them.
   const importFromDrive = useCallback(
-    async (root: string, label?: string) => {
-      importedRootsRef.current.add(root);
-      try {
-        const files = await loadTeslacamFiles(root);
-        if (files.length === 0) {
-          importedRootsRef.current.delete(root);
-          return;
-        }
-        await loadClips(files, label ?? root);
-      } catch (e) {
-        console.warn(`[AutoImport] failed to read ${root}:`, e);
-        importedRootsRef.current.delete(root);
-      }
-    },
+    ({ root, label }: TeslaDrive) =>
+      loadClips(loadTeslacamFiles(root), label, root),
     [loadClips],
   );
 
-  // Poll for drives; auto-import the first detected one when nothing is loaded.
+  // The main process polls for drives; auto-import the first detected one when nothing is loaded.
   useEffect(() => {
     let cancelled = false;
     const check = async () => {
@@ -142,19 +136,29 @@ export function App() {
       }
       if (cancelled) return;
       setDrives(found);
-      if (found.length > 0 && clipsRef.current.length === 0) {
-        const next = found.find((d) => !importedRootsRef.current.has(d.root));
-        if (next) await importFromDrive(next.root, next.label);
+      const disconnected = (root?: string) =>
+        !!root && !found.some((drive) => drive.root === root);
+      if (disconnected(importing.current?.root)) importing.current = null;
+      const removed = disconnected(activeDrive.current);
+      if (removed) {
+        activeDrive.current = undefined;
+        setClips([]);
+        setLibraryId((id) => id + 1);
+      }
+      if (
+        found.length &&
+        (removed || !clipsRef.current.length) &&
+        !importing.current
+      ) {
+        await importFromDrive(found[0]);
       }
     };
     void check();
-    const timer = setInterval(check, 5000);
     const unsub = window.electronAPI?.onTeslacamChanged?.(() => {
       void check();
     });
     return () => {
       cancelled = true;
-      clearInterval(timer);
       unsub?.();
     };
   }, [importFromDrive]);
@@ -188,24 +192,17 @@ export function App() {
       const items = e.dataTransfer?.items;
       if (!items || items.length === 0) return;
 
-      // Try to get a directory entry
-      for (let i = 0; i < items.length; i++) {
-        const entry = items[i].webkitGetAsEntry?.();
-        if (entry?.isDirectory) {
-          const files = await readDirectoryFiles(
-            entry as FileSystemDirectoryEntry,
-          );
-          if (files.length > 0) {
-            await loadClips(files, entry.name);
-            return;
-          }
-        }
-      }
-
-      // Fallback: treat dropped files directly
-      const files = e.dataTransfer?.files;
-      if (files && files.length > 0) {
-        await loadClips(files);
+      // DataTransfer is only readable synchronously during the drop event.
+      const entry = Array.from(items)
+        .map((item) => item.webkitGetAsEntry?.())
+        .find((item) => item?.isDirectory);
+      if (entry) {
+        await loadClips(
+          readDirectoryFiles(entry as FileSystemDirectoryEntry),
+          entry.name,
+        );
+      } else if (e.dataTransfer?.files.length) {
+        await loadClips(Array.from(e.dataTransfer.files));
       }
     },
     [loadClips],
@@ -227,9 +224,10 @@ export function App() {
   return (
     <>
       <Home
+        key={libraryId}
         items={clips}
         lastFolder={lastFolder}
-        onOpenFolder={() => inputEl.current?.click()}
+        onOpenFolder={openFolder}
         onDeleteClip={(clip) => {
           setClips((current) => current.filter((item) => item !== clip));
         }}
@@ -241,7 +239,7 @@ export function App() {
           (c.sourcePaths?.[0] ?? '').startsWith(drives[0].root),
         ) && (
           <button
-            onClick={() => importFromDrive(drives[0].root, drives[0].label)}
+            onClick={() => importFromDrive(drives[0])}
             className="glass-panel fixed top-12 left-1/2 z-[60] flex -translate-x-1/2 items-center gap-2 rounded-full px-3 py-1.5 text-xs text-neutral-300 transition-colors hover:bg-white/10 hover:text-white"
             title={t('drive.reimport')}
           >
@@ -257,7 +255,11 @@ export function App() {
         ref={inputEl}
         type="file"
         multiple
-        onChange={(event) => loadClips(event.target.files as FileList)}
+        onChange={async (event) => {
+          const files = Array.from(event.target.files ?? []);
+          event.target.value = '';
+          if (files.length) await loadClips(files);
+        }}
       />
 
       {/* Drag overlay */}

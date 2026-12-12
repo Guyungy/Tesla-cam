@@ -23,6 +23,8 @@ export type FileLike = {
 };
 
 export type CamClip = {
+  /** Directory identity within a single library import. */
+  id: string;
   name: string;
   type?: ClipType;
   saveType?: 'aeb' | 'manual';
@@ -64,6 +66,8 @@ export type ViewType =
   | 'right_pillar';
 
 export type CamFootage = {
+  /** Aborted when the viewer releases this load, including its background scans. */
+  signal?: AbortSignal;
   segments: CamSegment[];
   duration: number;
   urls: string[];

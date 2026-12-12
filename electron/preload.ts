@@ -31,8 +31,31 @@ contextBridge.exposeInMainWorld('electronAPI', {
   },
 
   // Fast compose export (source files → FFmpeg filter_complex)
-  exportCompose: (payload: ComposeExportRequest) =>
-    ipcRenderer.invoke('export-compose', payload),
+  exportCompose: async (
+    payload: ComposeExportRequest,
+    renderBar?: (offset: number) => Promise<ArrayBuffer>,
+  ) => {
+    const connect = (event: Electron.IpcRendererEvent, id: string) => {
+      if (id !== payload.sessionId) return;
+      const port = event.ports[0];
+      port.onmessage = async ({ data: seconds }) => {
+        try {
+          if (!renderBar) throw new Error('Missing dashboard renderer');
+          const bytes = await renderBar(seconds);
+          // Electron's main-process port expects a cloned ArrayBuffer.
+          port.postMessage(bytes);
+        } catch (error) {
+          port.postMessage(String(error));
+        }
+      };
+    };
+    ipcRenderer.on('compose-dashboard', connect);
+    try {
+      return await ipcRenderer.invoke('export-compose', payload);
+    } finally {
+      ipcRenderer.removeListener('compose-dashboard', connect);
+    }
+  },
   exportComposeCancel: (sessionId: string) =>
     ipcRenderer.send('export-compose-cancel', { sessionId }),
   onExportComposeProgress: (callback: (data: ComposeProgressEvent) => void) => {

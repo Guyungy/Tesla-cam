@@ -4,7 +4,13 @@
  */
 import { expect, test } from '@playwright/test';
 
-import { convertToDataPoints, type RawSEIMessage } from '../src/utils/parseSEI';
+import { extractFootageSEI } from '../src/utils/genFootage';
+import {
+  convertToDataPoints,
+  extractSEIFromFile,
+  type RawSEIMessage,
+} from '../src/utils/parseSEI';
+import { TeslaFile } from '../src/utils/teslaFile';
 
 function msgs(
   count: number,
@@ -124,4 +130,72 @@ test('out-of-range pedal and steering are clamped, not wrapped', () => {
 
 test('empty input yields empty output', () => {
   expect(convertToDataPoints([], 0, 60)).toEqual([]);
+});
+
+test('corrupt extended box sizes neither loop nor trigger a large full-file read', async () => {
+  const header = Buffer.alloc(16);
+  header.writeUInt32BE(1);
+  header.write('free', 4);
+  const file = new File([header], 'bad.mp4');
+  expect(await extractSEIFromFile(file)).toEqual([]);
+  let fullReads = 0;
+  const large = {
+    name: file.name,
+    type: file.type,
+    size: 2 ** 31,
+    slice: () => file,
+    text: async () => '',
+    arrayBuffer: async () => {
+      fullReads++;
+      return new ArrayBuffer(0);
+    },
+  };
+  expect(await extractSEIFromFile(large)).toEqual([]);
+  expect(fullReads).toBe(0);
+});
+
+test('switching clips terminates busy SEI workers and skips queued drive segments', async () => {
+  const original = globalThis.Worker;
+  const requests: string[] = [];
+  let terminated = 0;
+  class BusyWorker extends EventTarget {
+    postMessage({ file }: { file: { absPath: string } }) {
+      requests.push(file.absPath);
+    }
+    terminate() {
+      terminated++;
+    }
+  }
+  globalThis.Worker = BusyWorker as unknown as typeof Worker;
+  try {
+    const controller = new AbortController();
+    const segments = Array.from({ length: 10 }, (_, i) => ({
+      name: '2026-10-01_11-22-0' + i,
+      startSeconds: i,
+      duration: 1,
+    }));
+    const files = segments.map(
+      ({ name }) =>
+        new TeslaFile({
+          name: name + '-front.mp4',
+          size: 123,
+          mime: 'video/mp4',
+          relPath: name,
+          absPath: '/drive/' + name,
+        }),
+    );
+    const task = extractFootageSEI(files, {
+      signal: controller.signal,
+      segments,
+      duration: 10,
+      urls: [],
+    });
+    controller.abort();
+    expect(await task).toBeUndefined();
+    expect(requests).toEqual([files[0].path, files[1].path]);
+    expect(terminated).toBe(2);
+  } finally {
+    if (original) globalThis.Worker = original;
+    else Reflect.deleteProperty(globalThis, 'Worker');
+  }
 });

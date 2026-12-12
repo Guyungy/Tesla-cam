@@ -23,7 +23,7 @@ const STORAGE_KEY = 'tesla-cam-export-settings';
 const DEFAULTS: ExportSettings = {
   showTime: true,
   showLocation: true,
-  showDriveData: false,
+  showDriveData: true,
   hwAccel: true,
   // Defaults to screenshot parity, which is what was asked for; the option
   // exists to trade resolution back for size and encode time.

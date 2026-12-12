@@ -3,17 +3,16 @@
  * thread. One message per file; replies with converted datapoints.
  */
 import { convertToDataPoints, extractSEIFromFile } from './parseSEI';
+import { TeslaFile, type TeslaFileEntry } from './teslaFile';
 import type { SEIDataPoint } from './types';
 
 export type SeiWorkerRequest = {
-  id: number;
-  file: File;
+  file: File | TeslaFileEntry;
   startSeconds: number;
   duration: number;
 };
 
 export type SeiWorkerResponse = {
-  id: number;
   points?: SEIDataPoint[];
   error?: string;
 };
@@ -25,13 +24,15 @@ const workerSelf = self as unknown as {
 };
 
 workerSelf.onmessage = async (e: MessageEvent<SeiWorkerRequest>) => {
-  const { id, file, startSeconds, duration } = e.data;
+  const { file, startSeconds, duration } = e.data;
   try {
-    const raw = await extractSEIFromFile(file);
+    // Structured cloning preserves native Files but drops class methods.
+    const source = 'absPath' in file ? new TeslaFile(file) : file;
+    const raw = await extractSEIFromFile(source);
     const points =
       raw.length > 0 ? convertToDataPoints(raw, startSeconds, duration) : [];
-    workerSelf.postMessage({ id, points });
+    workerSelf.postMessage({ points });
   } catch (err) {
-    workerSelf.postMessage({ id, error: String(err) });
+    workerSelf.postMessage({ error: String(err) });
   }
 };

@@ -1,6 +1,6 @@
 import clsx from 'clsx';
 import dayjs from 'dayjs';
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useMemo, useRef, useState } from 'react';
 import { FaFilter, FaSearch } from 'react-icons/fa';
 import { MdLocalMovies, MdSdStorage, MdSecurity } from 'react-icons/md';
 
@@ -25,7 +25,12 @@ type DateGroup = {
   clips: CamClip[];
 };
 
-export function Sidebar({ items, activeClip, onSelect, onOpenFolder }: Props) {
+export const Sidebar = memo(function Sidebar({
+  items,
+  activeClip,
+  onSelect,
+  onOpenFolder,
+}: Props) {
   const { t } = useI18n();
   const [filter, setFilter] = useState<FilterType>('all');
   const [search, setSearch] = useState('');
@@ -72,22 +77,22 @@ export function Sidebar({ items, activeClip, onSelect, onOpenFolder }: Props) {
   );
 
   const filteredItems = useMemo(() => {
+    const searchLower = search.trim().toLowerCase();
     return items.filter((item) => {
-      const matchType = filter === 'all' || item.type === filter;
-      const searchLower = search.toLowerCase();
+      if (filter !== 'all' && item.type !== filter) return false;
+      if (!searchLower) return true;
       const name = item.name.toLowerCase();
       const city = item.event?.city?.toLowerCase() || '';
       const street = item.event?.street?.toLowerCase() || '';
       const reason = item.event?.reason?.toLowerCase() || '';
       const formattedName = name.replace(/_/g, ' ').replace(/-/g, ':');
-      const matchSearch =
-        !searchLower ||
+      return (
         name.includes(searchLower) ||
         formattedName.includes(searchLower) ||
         city.includes(searchLower) ||
         street.includes(searchLower) ||
-        reason.includes(searchLower);
-      return matchType && matchSearch;
+        reason.includes(searchLower)
+      );
     });
   }, [items, filter, search]);
 
@@ -229,10 +234,10 @@ export function Sidebar({ items, activeClip, onSelect, onOpenFolder }: Props) {
               <div className="flex flex-col gap-1">
                 {group.clips.map((item) => (
                   <Clip
-                    key={item.name}
+                    key={item.id}
                     item={item}
-                    active={item.name === activeClip?.name}
-                    onClick={() => onSelect(item)}
+                    active={item === activeClip}
+                    onClick={onSelect}
                   />
                 ))}
               </div>
@@ -260,4 +265,4 @@ export function Sidebar({ items, activeClip, onSelect, onOpenFolder }: Props) {
       </div>
     </div>
   );
-}
+});

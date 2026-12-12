@@ -11,7 +11,7 @@ import { createRequire } from 'module';
 import os from 'os';
 import path from 'path';
 
-import { prepareComposeExport } from '../electron/composeExport';
+import { DASHBOARD_FPS, prepareComposeExport } from '../electron/composeExport';
 import type {
   ComposeExportRequest,
   ComposeViewType,
@@ -135,6 +135,62 @@ function regionLuma(
   expect(m, `signalstats output for crop ${crop}`).toBeTruthy();
   return Number(m![1]);
 }
+
+test('player export uses the supplied badges and a changing dashboard without legacy text', () => {
+  const png = (source: string) => {
+    const result = spawnSync(ffmpeg, [
+      '-v',
+      'error',
+      '-f',
+      'lavfi',
+      '-i',
+      source,
+      '-frames:v',
+      '1',
+      '-c:v',
+      'png',
+      '-f',
+      'image2pipe',
+      'pipe:1',
+    ]);
+    expect(result.status, result.stderr.toString()).toBe(0);
+    return result.stdout;
+  };
+  const badges = png(
+    'color=black@0:size=960x480,format=rgba,drawbox=x=8:y=8:w=48:h=24:color=white:t=fill:replace=1',
+  );
+  const start = png('color=white:size=960x64');
+  const end = png('color=black:size=960x64');
+  const out = path.join(tmpRoot, 'player.mp4');
+  const prepared = prepareComposeExport(
+    makeRequest('grid6', {
+      player: {
+        width: 960,
+        videoHeight: 480,
+        barHeight: 64,
+        height: 544,
+        labelsPng: Uint8Array.from(badges).buffer,
+      },
+    }),
+    out,
+  );
+  try {
+    expect(graphOf(prepared)).not.toContain('drawtext');
+    const input = Buffer.concat(
+      Array.from({ length: 2 * DASHBOARD_FPS }, (_, i) =>
+        i < DASHBOARD_FPS ? start : end,
+      ),
+    );
+    const result = spawnSync(ffmpeg, prepared.args, { input });
+    expect(result.status, result.stderr.toString()).toBe(0);
+    expect(regionLuma(out, '32:12:16:14', 1.5)).toBeGreaterThan(200);
+    expect(regionLuma(out, '960:64:0:480', 0.5)).toBeGreaterThan(200);
+    expect(regionLuma(out, '960:64:0:480', 1.5)).toBeLessThan(30);
+  } finally {
+    if (prepared.tmpDir)
+      fs.rmSync(prepared.tmpDir, { recursive: true, force: true });
+  }
+});
 
 // ── Argument construction (fast, no encoding) ──
 

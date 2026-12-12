@@ -1,24 +1,28 @@
 import dayjs from 'dayjs';
 import { useCallback, useMemo, useRef, useState } from 'react';
 
-import type { ComposeLayout } from '../../../electron/composeTypes';
+import type { PlayerSize } from '../../../electron/playerLayout';
 import type { TranslationKey } from '../../i18n';
 import type {
   CamClip,
   CamFootage,
   CamName,
-  ExportCanvasSize,
   SeekInfo,
   ViewType,
 } from '../../utils';
 import {
   calcSeekInfo,
-  parseTime,
-  resolveOverlayBarLayout,
   selectSegmentsInRange,
   sourcePathFor,
 } from '../../utils';
 import type { ExportSettings } from '../useExportSettings';
+import {
+  canvasContext,
+  type DashboardFrame,
+  drawExportBar,
+  drawLabels,
+  png,
+} from './playerGraphics';
 
 /** Canvas RGBA pipe is heavy — keep a cap. Compose export can go longer. */
 const MAX_EXPORT_SECONDS = 60;
@@ -44,23 +48,12 @@ type Params = {
   /** Draw the current composed frame onto a canvas (canvas export path) */
   drawFrame: (
     ctx: CanvasRenderingContext2D,
-    width: number,
-    height: number,
-    layout: ViewType,
-    videoHeight: number,
+    size: PlayerSize,
+    seconds: number,
   ) => void;
-  resolveCanvasSize: (maxWidth?: number) => ExportCanvasSize;
-  /** Update the time/location shown by drawFrame's overlay */
-  setOverlayTimeLocation: (time: string, location: string) => void;
-  locationText: string;
-  formatTime: string;
-  timestampFmt: string;
-  /** Localized camera labels for the export overlay */
+  resolveCanvasSize: (maxWidth?: number) => PlayerSize;
+  frameAt: (seconds: number) => DashboardFrame;
   camLabels: Record<CamName, string>;
-  buildDriveWindows: (
-    rangeStart: number,
-    rangeDuration: number,
-  ) => { start: number; end: number; text: string }[];
   exportSettings: ExportSettings;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
   setToastMsg: (msg: string | null) => void;
@@ -86,12 +79,8 @@ export function useVideoExport({
   setSegmentIndex,
   drawFrame,
   resolveCanvasSize,
-  setOverlayTimeLocation,
-  locationText,
-  formatTime,
-  timestampFmt,
+  frameAt,
   camLabels,
-  buildDriveWindows,
   exportSettings,
   t,
   setToastMsg,
@@ -173,16 +162,19 @@ export function useVideoExport({
     timeoutMs = 5000,
   ): Promise<void> => {
     return new Promise((resolve) => {
-      if (video.readyState >= 2) {
+      if (!video.seeking && video.readyState >= 2) {
         resolve();
         return;
       }
-      const timer = setTimeout(resolve, timeoutMs);
-      const onReady = () => {
+      const finish = () => {
         clearTimeout(timer);
         video.removeEventListener('canplay', onReady);
         video.removeEventListener('seeked', onReady);
         resolve();
+      };
+      const timer = setTimeout(finish, timeoutMs);
+      const onReady = () => {
+        if (!video.seeking && video.readyState >= 2) finish();
       };
       video.addEventListener('canplay', onReady);
       video.addEventListener('seeked', onReady);
@@ -295,61 +287,6 @@ export function useVideoExport({
     [clip.videos, footage.segments, camLabels],
   );
 
-  /**
-   * Geometry for the compose export — the same numbers the screenshot canvas
-   * uses, so the two outputs are laid out identically instead of each applying
-   * its own constants.
-   */
-  const buildComposeLayout = useCallback((): ComposeLayout => {
-    // Video honours the resolution setting; screenshots stay at full quality.
-    const size = resolveCanvasSize(exportSettings.videoMaxWidth);
-    const barLayout = resolveOverlayBarLayout(size.scale);
-    const hPad = Math.round(22 * size.scale);
-    const leftTextX = hPad + barLayout.iconSize + Math.round(16 * size.scale);
-
-    return {
-      width: size.width,
-      height: size.height,
-      videoHeight: size.videoHeight,
-      barHeight: size.barHeight,
-      scale: size.scale,
-      padding: barLayout.padding,
-      brandSize: barLayout.brandSize,
-      titleSize: barLayout.titleSize,
-      subSize: barLayout.subSize,
-      gap: barLayout.gap,
-      iconSize: barLayout.iconSize,
-      hPad,
-      leftTextX,
-    };
-  }, [resolveCanvasSize, exportSettings.videoMaxWidth]);
-
-  /**
-   * One localized timestamp per second of the export. FFmpeg's built-in clock
-   * can only render `YYYY-MM-DD HH:MM:SS`, which does not match what the app
-   * and the screenshot show.
-   */
-  const buildTimeWindows = useCallback(
-    (rangeStart: number, rangeDuration: number) => {
-      const windows: { start: number; end: number; text: string }[] = [];
-      const total = Math.ceil(rangeDuration);
-      for (let i = 0; i < total; i++) {
-        const info = calcSeekInfo(footage, rangeStart + i);
-        if (!info) continue;
-        const text = dayjs(parseTime(footage.segments[info.index].name))
-          .add(info.seconds, 'second')
-          .format(timestampFmt);
-        windows.push({
-          start: i,
-          end: Math.min(i + 1, rangeDuration),
-          text,
-        });
-      }
-      return windows;
-    },
-    [footage, timestampFmt],
-  );
-
   // ── Export entry point ──
   const exportCurrentView = useCallback(async () => {
     if (exporting) return;
@@ -401,47 +338,41 @@ export function useVideoExport({
       });
 
       try {
-        // Export-start wall-clock moment: static label as fallback, unix
-        // epoch for a live-updating drawtext clock in the output video.
-        const exportStartMoment = (() => {
-          const info = calcSeekInfo(footage, exportStartSeconds);
-          if (!info) return null;
-          return dayjs(parseTime(footage.segments[info.index].name)).add(
-            info.seconds,
-            'second',
-          );
-        })();
+        const size = resolveCanvasSize(exportSettings.videoMaxWidth);
+        let labelsPng: ArrayBuffer | undefined;
+        if (viewType.startsWith('grid')) {
+          const labels = canvasContext(size.width, size.videoHeight);
+          drawLabels(labels, viewType, camLabels, size.scale);
+          labelsPng = await png(labels.canvas);
+        }
+        // Only encode the small instrument strip. FFmpeg composes the
+        // original videos and requests one timestamp at a time.
+        const bar = size.barHeight
+          ? canvasContext(size.width, size.barHeight)
+          : null;
+        const renderBar = bar
+          ? (offset: number) => {
+              drawExportBar(bar, size, frameAt(exportStartSeconds + offset));
+              return png(bar.canvas);
+            }
+          : undefined;
 
-        const result = await window.electronAPI.exportCompose({
-          sessionId,
-          fileName,
-          viewType,
-          startSeconds: exportStartSeconds,
-          durationSeconds: exportableSeconds,
-          segments: buildComposeSegments(exportStartSeconds, exportableSeconds),
-          labels: camLabels,
-          layout: buildComposeLayout(),
-          overlay: {
-            showTime: exportSettings.showTime,
-            showLocation: exportSettings.showLocation,
-            showDriveData: exportSettings.showDriveData,
-            locationText,
-            baseTimestampLabel:
-              exportStartMoment?.format(timestampFmt) ?? formatTime,
-            baseTimestampEpoch: exportStartMoment?.unix(),
-            brandText: 'TESLA CINEMA',
-            timeWindows: exportSettings.showTime
-              ? buildTimeWindows(exportStartSeconds, exportableSeconds)
-              : undefined,
-            driveWindows: exportSettings.showDriveData
-              ? buildDriveWindows(exportStartSeconds, exportableSeconds)
-              : undefined,
+        const result = await window.electronAPI.exportCompose(
+          {
+            sessionId,
+            fileName,
+            viewType,
+            startSeconds: exportStartSeconds,
+            durationSeconds: exportableSeconds,
+            segments: buildComposeSegments(
+              exportStartSeconds,
+              exportableSeconds,
+            ),
+            player: { ...size, labelsPng },
+            useHardware: exportSettings.hwAccel,
           },
-          // Omitted on purpose: the main process reads the real source rate
-          // (~36 fps on current firmware, ~24 on older clips) instead of
-          // resampling everything to a fixed 30.
-          useHardware: exportSettings.hwAccel,
-        });
+          renderBar,
+        );
 
         unsub?.();
         activeExportSessionRef.current = null;
@@ -485,21 +416,15 @@ export function useVideoExport({
       setPlaying(false);
       setPlaybackRate(1);
       await waitForLayoutCommit();
-      const initialSeekInfo = await seekExportFrame(exportStartSeconds);
+      await seekExportFrame(exportStartSeconds);
 
-      const { width, height, videoHeight } = resolveCanvasSize();
+      const size = resolveCanvasSize(exportSettings.videoMaxWidth);
+      const { width, height } = size;
       const canvas = document.createElement('canvas');
       canvas.width = width;
       canvas.height = height;
       const ctx = canvas.getContext('2d');
       if (!ctx) throw new Error('Failed to create canvas context');
-
-      const exportTime = dayjs(
-        parseTime(footage.segments[initialSeekInfo.index].name),
-      )
-        .add(initialSeekInfo.seconds, 'second')
-        .format(timestampFmt);
-      setOverlayTimeLocation(exportTime, locationText);
 
       const fps = 30;
 
@@ -577,15 +502,8 @@ export function useVideoExport({
             exportStartSeconds + virtualElapsed,
             footage.duration,
           );
-          const frameSeekInfo = await seekExportFrame(targetClipSeconds);
-          const overlayTime = dayjs(
-            parseTime(footage.segments[frameSeekInfo.index].name),
-          )
-            .add(frameSeekInfo.seconds, 'second')
-            .format(timestampFmt);
-          setOverlayTimeLocation(overlayTime, locationText);
-
-          drawFrame(ctx, width, height, viewType, videoHeight);
+          await seekExportFrame(targetClipSeconds);
+          drawFrame(ctx, size, targetClipSeconds);
           const frameBytes = canvasToRgbaBytes(ctx, width, height);
           await window.electronAPI!.exportFrame(sessionId, frameBytes);
 
@@ -639,22 +557,16 @@ export function useVideoExport({
     exporting,
     playbackRate,
     drawFrame,
-    locationText,
+    frameAt,
     resolveCanvasSize,
     viewType,
     t,
-    timestampFmt,
     seekExportFrame,
     waitForLayoutCommit,
     canUseComposeExport,
     buildComposeSegments,
-    buildComposeLayout,
-    buildDriveWindows,
-    buildTimeWindows,
     exportSettings,
-    formatTime,
     camLabels,
-    setOverlayTimeLocation,
     setPlaying,
     setPlaybackRate,
     setToastMsg,

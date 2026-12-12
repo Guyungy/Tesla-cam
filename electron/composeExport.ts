@@ -13,6 +13,7 @@ import type {
   ComposeSegment,
   ComposeViewType,
 } from './composeTypes.js';
+import { cameraCells } from './playerLayout.js';
 
 export type { ComposeExportRequest } from './composeTypes.js';
 
@@ -85,6 +86,7 @@ type Piece = {
 const CELL_W = 960;
 const CELL_H = 540;
 const BOTTOM_BAR = 60;
+export const DASHBOARD_FPS = 10;
 
 function even(n: number): number {
   const r = Math.max(2, Math.round(n));
@@ -267,19 +269,6 @@ export function collectCamPieces(
   return pieces;
 }
 
-function camsForView(viewType: ComposeViewType): CamName[] {
-  switch (viewType) {
-    case 'grid6':
-      return ['left', 'front', 'right', 'left_pillar', 'back', 'right_pillar'];
-    case 'grid4':
-      return ['front', 'back', 'left', 'right'];
-    case 'grid4old':
-      return ['front', 'left', 'back', 'right'];
-    default:
-      return [viewType];
-  }
-}
-
 function layoutSize(viewType: ComposeViewType): {
   width: number;
   height: number;
@@ -323,21 +312,22 @@ export function prepareComposeExport(
 ): PreparedCompose {
   const encoder = opts.encoder || 'libx264';
   const fps = req.fps && req.fps > 0 ? req.fps : 30;
-  const cams = camsForView(req.viewType);
   const legacy = layoutSize(req.viewType);
-  const width = req.layout?.width ?? legacy.width;
-  const videoHeight = req.layout?.videoHeight ?? legacy.videoHeight;
+  const player = req.player;
+  const width = player?.width ?? req.layout?.width ?? legacy.width;
+  const videoHeight =
+    player?.videoHeight ?? req.layout?.videoHeight ?? legacy.videoHeight;
   const bar = req.layout ?? defaultBarLayout(width);
-  const barHeight = bar.barHeight;
-  const height = req.layout?.height ?? even(videoHeight + barHeight);
-  const gridCellW = evenDown(width / (req.viewType === 'grid4' ? 2 : 3));
-  const gridCellH = evenDown(videoHeight / 2);
+  const barHeight = player?.barHeight ?? bar.barHeight;
+  const height =
+    player?.height ?? req.layout?.height ?? even(videoHeight + barHeight);
+  const cells = cameraCells(req.viewType, width, videoHeight);
 
   // The overlay glyph is decorative: if it cannot be read, drop it rather than
   // handing FFmpeg an input that fails the whole encode. This bit an installed
   // build, where the path resolved inside app.asar and only ffmpeg could tell.
   const iconPath =
-    opts.iconPath && bar.iconSize > 0 && fs.existsSync(opts.iconPath)
+    !player && opts.iconPath && bar.iconSize > 0 && fs.existsSync(opts.iconPath)
       ? opts.iconPath
       : undefined;
 
@@ -345,7 +335,7 @@ export function prepareComposeExport(
   const camGroups: { cam: CamName; pieces: Piece[]; inputOffset: number }[] =
     [];
 
-  for (const cam of cams) {
+  for (const { cam } of cells) {
     const pieces = collectCamPieces(
       req.segments,
       cam,
@@ -364,7 +354,7 @@ export function prepareComposeExport(
   }
 
   const filterParts: string[] = [];
-  const camLabels = req.labels || {};
+  const camLabels = player ? {} : req.labels || {};
   const scaledPads: string[] = [];
   const textPool = new TextFilePool();
 
@@ -372,20 +362,8 @@ export function prepareComposeExport(
     const group = camGroups[g];
     const pieceLabels: string[] = [];
 
-    // Cells are carved out of the real canvas rather than fixed 16:9 blocks.
-    // Tesla cameras are 1.54:1, so 960x540 cells letterboxed every one of them.
-    let cellW = gridCellW;
-    let cellH = gridCellH;
-    if (req.viewType === 'grid4old' && group.cam === 'front') {
-      cellW = evenDown(width);
-      cellH = evenDown(videoHeight * 0.6);
-    } else if (req.viewType === 'grid4old') {
-      cellW = evenDown(width / 3);
-      cellH = evenDown(videoHeight * 0.4);
-    } else if (!req.viewType.startsWith('grid')) {
-      cellW = evenDown(width);
-      cellH = evenDown(videoHeight);
-    }
+    const cellW = evenDown(cells[g].width);
+    const cellH = evenDown(cells[g].height);
 
     const concatOut = `cam${g}`;
 
@@ -425,7 +403,7 @@ export function prepareComposeExport(
           `[${inIdx}:v]trim=start=${trimStart.toFixed(3)}:duration=${trimDur.toFixed(3)},setpts=PTS-STARTPTS,fps=${fps}[${lab}raw]`,
         );
         filterParts.push(
-          `[${lab}raw]scale=${even(cellW)}:${even(cellH)}:force_original_aspect_ratio=decrease,pad=${even(cellW)}:${even(cellH)}:(ow-iw)/2:(oh-ih)/2:black[${lab}]`,
+          `[${lab}raw]scale=${even(cellW)}:${even(cellH)}:force_original_aspect_ratio=decrease,pad=${even(cellW)}:${even(cellH)}:(ow-iw)/2:(oh-ih)/2:black,setsar=1[${lab}]`,
         );
         pieceLabels.push(`[${lab}]`);
         windowCursor = Math.max(windowCursor, piece.windowStart + trimDur);
@@ -472,13 +450,17 @@ export function prepareComposeExport(
     scaledPads.push(`[${concatOut}]`);
   }
 
-  if (req.viewType === 'grid6') {
-    filterParts.push(
-      `${scaledPads.join('')}xstack=inputs=6:layout=0_0|${gridCellW}_0|${gridCellW * 2}_0|0_${gridCellH}|${gridCellW}_${gridCellH}|${gridCellW * 2}_${gridCellH}[grid]`,
+  if (req.viewType === 'grid6' || req.viewType === 'grid4') {
+    const offsets = cells.map(
+      ({ x, y }) => Math.floor(x / 2) * 2 + '_' + Math.floor(y / 2) * 2,
     );
-  } else if (req.viewType === 'grid4') {
     filterParts.push(
-      `${scaledPads.join('')}xstack=inputs=4:layout=0_0|${gridCellW}_0|0_${gridCellH}|${gridCellW}_${gridCellH}[grid]`,
+      scaledPads.join('') +
+        'xstack=inputs=' +
+        cells.length +
+        ':layout=' +
+        offsets.join('|') +
+        '[grid]',
     );
   } else if (req.viewType === 'grid4old') {
     filterParts.push(
@@ -502,129 +484,160 @@ export function prepareComposeExport(
     current = next;
   };
 
-  // ── Bottom info bar, matching the canvas overlay in Viewer.drawFrame ──
-  const barY = videoHeight;
-  const brandY = barY + bar.padding;
-  const titleY = brandY + bar.brandSize + bar.gap;
+  const extraInputs: string[] = [];
+  if (player) {
+    let index = inputPaths.length;
+    if (player.labelsPng) {
+      const file = path.join(textPool.ensureDir(), 'labels.png');
+      fs.writeFileSync(file, new Uint8Array(player.labelsPng));
+      extraInputs.push('-i', file);
+      filterParts.push(
+        `[${current}][${index++}:v]overlay=0:0:eof_action=repeat[badges]`,
+      );
+      current = 'badges';
+    }
+    if (barHeight) {
+      extraInputs.push(
+        '-f',
+        'image2pipe',
+        '-framerate',
+        String(DASHBOARD_FPS),
+        '-c:v',
+        'png',
+        '-probesize',
+        '32',
+        '-i',
+        'pipe:0',
+      );
+      filterParts.push(
+        `[${current}][${index}:v]overlay=0:${videoHeight}:eof_action=repeat[dashboard]`,
+      );
+      current = 'dashboard';
+    }
+  } else {
+    // Legacy callers without a player surface use text overlays.
+    const barY = videoHeight;
+    const brandY = barY + bar.padding;
+    const titleY = brandY + bar.brandSize + bar.gap;
 
-  chain(
-    `drawbox=x=0:y=${barY}:w=${width}:h=${barHeight}:color=0x111111@1:t=fill`,
-  );
-  chain(`drawbox=x=0:y=${barY}:w=${width}:h=1:color=white@0.1:t=fill`);
-
-  // Tesla mark on a faint red plate, vertically centred in the bar.
-  if (iconPath) {
-    const iconX = bar.hPad;
-    const iconY = Math.round(barY + (barHeight - bar.iconSize) / 2);
-    const plateX = iconX - Math.round(8 * bar.scale);
-    const plateY = iconY - Math.round(6 * bar.scale);
     chain(
-      `drawbox=x=${plateX}:y=${plateY}:` +
-        `w=${bar.iconSize + Math.round(16 * bar.scale)}:` +
-        `h=${bar.iconSize + Math.round(12 * bar.scale)}:` +
-        `color=0xe11d48@0.12:t=fill`,
+      `drawbox=x=0:y=${barY}:w=${width}:h=${barHeight}:color=0x111111@1:t=fill`,
     );
-    const iconIn = inputPaths.length; // appended after every video input
-    filterParts.push(
-      `[${iconIn}:v]scale=${bar.iconSize}:${bar.iconSize}[teslaicon]`,
-    );
-    const next = `ov${step++}`;
-    filterParts.push(
-      `[${current}][teslaicon]overlay=${iconX}:${iconY}:format=auto[${next}]`,
-    );
-    current = next;
-  }
+    chain(`drawbox=x=0:y=${barY}:w=${width}:h=1:color=white@0.1:t=fill`);
 
-  if (overlay.showTime !== false) {
-    if (overlay.brandText) {
+    // Tesla mark on a faint red plate, vertically centred in the bar.
+    if (iconPath) {
+      const iconX = bar.hPad;
+      const iconY = Math.round(barY + (barHeight - bar.iconSize) / 2);
+      const plateX = iconX - Math.round(8 * bar.scale);
+      const plateY = iconY - Math.round(6 * bar.scale);
+      chain(
+        `drawbox=x=${plateX}:y=${plateY}:` +
+          `w=${bar.iconSize + Math.round(16 * bar.scale)}:` +
+          `h=${bar.iconSize + Math.round(12 * bar.scale)}:` +
+          `color=0xe11d48@0.12:t=fill`,
+      );
+      const iconIn = inputPaths.length; // appended after every video input
+      filterParts.push(
+        `[${iconIn}:v]scale=${bar.iconSize}:${bar.iconSize}[teslaicon]`,
+      );
+      const next = `ov${step++}`;
+      filterParts.push(
+        `[${current}][teslaicon]overlay=${iconX}:${iconY}:format=auto[${next}]`,
+      );
+      current = next;
+    }
+
+    if (overlay.showTime !== false) {
+      if (overlay.brandText) {
+        chain(
+          drawtextFile(
+            textPool,
+            overlay.brandText,
+            `fontsize=${bar.brandSize}:fontcolor=0xfb7185:x=${bar.leftTextX}:y=${brandY}`,
+          ),
+        );
+      }
+
+      const titleStyle = `fontsize=${bar.titleSize}:fontcolor=0xfafafa:x=${bar.leftTextX}:y=${titleY}`;
+      if (overlay.timeWindows?.length) {
+        // Pre-rendered localized timestamps, one gated window per second.
+        for (const w of overlay.timeWindows) {
+          if (!w.text || !(w.end > w.start)) continue;
+          chain(
+            drawtextFile(
+              textPool,
+              w.text,
+              `${titleStyle}:enable='between(t,${w.start.toFixed(3)},${w.end.toFixed(3)})'`,
+            ),
+          );
+        }
+      } else if (
+        typeof overlay.baseTimestampEpoch === 'number' &&
+        Number.isFinite(overlay.baseTimestampEpoch)
+      ) {
+        // Fallback: ffmpeg's own clock, fixed 'YYYY-MM-DD HH:MM:SS' format.
+        chain(
+          drawtextRaw(
+            `%{pts\\:localtime\\:${Math.round(overlay.baseTimestampEpoch)}}`,
+            titleStyle,
+          ),
+        );
+      } else if (overlay.baseTimestampLabel) {
+        chain(drawtextFile(textPool, overlay.baseTimestampLabel, titleStyle));
+      }
+    }
+
+    const hasDriveText = !!(
+      overlay.showDriveData && overlay.driveWindows?.length
+    );
+
+    if (overlay.showLocation && overlay.locationText) {
+      // Location is centred when it owns the right side, and moves up when the
+      // drive readout also needs a row there.
+      const locY = hasDriveText
+        ? barY + bar.padding
+        : Math.round(barY + (barHeight - bar.subSize) / 2);
+      const locStyle = `fontsize=${bar.subSize}:x=w-tw-${bar.hPad}:y=${locY}`;
+
+      // The red accent to the left of the text. FFmpeg cannot reference another
+      // filter's text width, and measuring it in the renderer misplaces the bar
+      // because the two use different fonts. Instead draw the same string twice,
+      // both right-aligned to the same edge: the red pass carries a leading bar
+      // glyph and is wider, so once the plain pass paints over it only that
+      // glyph is left showing — exact at any width, no measurement.
       chain(
         drawtextFile(
           textPool,
-          overlay.brandText,
-          `fontsize=${bar.brandSize}:fontcolor=0xfb7185:x=${bar.leftTextX}:y=${brandY}`,
+          `▌ ${overlay.locationText}`,
+          `${locStyle}:fontcolor=0xef4444`,
+        ),
+      );
+      chain(
+        drawtextFile(
+          textPool,
+          overlay.locationText,
+          `${locStyle}:fontcolor=0xD4D4D8`,
         ),
       );
     }
 
-    const titleStyle = `fontsize=${bar.titleSize}:fontcolor=0xfafafa:x=${bar.leftTextX}:y=${titleY}`;
-    if (overlay.timeWindows?.length) {
-      // Pre-rendered localized timestamps, one gated window per second.
-      for (const w of overlay.timeWindows) {
+    if (overlay.showDriveData && overlay.driveWindows?.length) {
+      // One drawtext per pre-sampled window, gated by enable=between(t,…).
+      for (const w of overlay.driveWindows) {
         if (!w.text || !(w.end > w.start)) continue;
         chain(
           drawtextFile(
             textPool,
             w.text,
-            `${titleStyle}:enable='between(t,${w.start.toFixed(3)},${w.end.toFixed(3)})'`,
+            `fontsize=${bar.subSize}:fontcolor=0x22c55e:x=w-tw-${bar.hPad}:` +
+              `y=${barY + barHeight - bar.subSize - bar.padding}:` +
+              `enable='between(t,${w.start.toFixed(3)},${w.end.toFixed(3)})'`,
           ),
         );
       }
-    } else if (
-      typeof overlay.baseTimestampEpoch === 'number' &&
-      Number.isFinite(overlay.baseTimestampEpoch)
-    ) {
-      // Fallback: ffmpeg's own clock, fixed 'YYYY-MM-DD HH:MM:SS' format.
-      chain(
-        drawtextRaw(
-          `%{pts\\:localtime\\:${Math.round(overlay.baseTimestampEpoch)}}`,
-          titleStyle,
-        ),
-      );
-    } else if (overlay.baseTimestampLabel) {
-      chain(drawtextFile(textPool, overlay.baseTimestampLabel, titleStyle));
     }
   }
-
-  const hasDriveText = !!(
-    overlay.showDriveData && overlay.driveWindows?.length
-  );
-
-  if (overlay.showLocation && overlay.locationText) {
-    // Location is centred when it owns the right side, and moves up when the
-    // drive readout also needs a row there.
-    const locY = hasDriveText
-      ? barY + bar.padding
-      : Math.round(barY + (barHeight - bar.subSize) / 2);
-    const locStyle = `fontsize=${bar.subSize}:x=w-tw-${bar.hPad}:y=${locY}`;
-
-    // The red accent to the left of the text. FFmpeg cannot reference another
-    // filter's text width, and measuring it in the renderer misplaces the bar
-    // because the two use different fonts. Instead draw the same string twice,
-    // both right-aligned to the same edge: the red pass carries a leading bar
-    // glyph and is wider, so once the plain pass paints over it only that
-    // glyph is left showing — exact at any width, no measurement.
-    chain(
-      drawtextFile(
-        textPool,
-        `▌ ${overlay.locationText}`,
-        `${locStyle}:fontcolor=0xef4444`,
-      ),
-    );
-    chain(
-      drawtextFile(
-        textPool,
-        overlay.locationText,
-        `${locStyle}:fontcolor=0xD4D4D8`,
-      ),
-    );
-  }
-
-  if (overlay.showDriveData && overlay.driveWindows?.length) {
-    // One drawtext per pre-sampled window, gated by enable=between(t,…).
-    for (const w of overlay.driveWindows) {
-      if (!w.text || !(w.end > w.start)) continue;
-      chain(
-        drawtextFile(
-          textPool,
-          w.text,
-          `fontsize=${bar.subSize}:fontcolor=0x22c55e:x=w-tw-${bar.hPad}:` +
-            `y=${barY + barHeight - bar.subSize - bar.padding}:` +
-            `enable='between(t,${w.start.toFixed(3)},${w.end.toFixed(3)})'`,
-        ),
-      );
-    }
-  }
-
   filterParts.push(`[${current}]format=yuv420p[vout]`);
 
   const filterComplex = filterParts.join(';');
@@ -635,6 +648,7 @@ export function prepareComposeExport(
   if (iconPath) {
     args.push('-i', iconPath);
   }
+  args.push(...extraInputs);
 
   // The graph goes in a file, not argv. Windows caps a command line at 32767
   // characters and one gated drawtext per second of export runs ~240 chars —

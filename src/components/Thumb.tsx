@@ -8,7 +8,7 @@ type Props = {
   file?: FileLike;
   /** Fallback: a video file to extract a poster frame from (lazy) */
   videoFile?: FileLike;
-  /** Stable cache key (clip name) so frames are generated once per clip */
+  /** Stable cache key (clip ID) so frames are generated once per clip */
   cacheKey?: string;
 };
 
@@ -49,6 +49,7 @@ function extractPosterFrame(videoFile: FileLike): Promise<string | null> {
     const video = document.createElement('video');
     video.preload = 'metadata';
     video.muted = true;
+    if (url.startsWith('teslacam:')) video.crossOrigin = 'anonymous';
     video.src = url;
 
     let settled = false;

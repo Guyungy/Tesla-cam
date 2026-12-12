@@ -5,108 +5,70 @@
 
 import type { FileLike } from './types';
 
-function readU32(view: DataView, offset: number): number {
-  return view.getUint32(offset, false);
-}
+// Read adjacent box headers together. A normal MP4 needs one window at
+// the start and, for trailing moov, one more after skipping the mdat.
+const WINDOW_SIZE = 4096;
 
-function readU64(view: DataView, offset: number): number {
-  const high = view.getUint32(offset, false);
-  const low = view.getUint32(offset + 4, false);
-  return Number((BigInt(high) << 32n) | BigInt(low));
-}
-
-function mvhdDuration(moov: ArrayBuffer): number | null {
-  const view = new DataView(moov);
-  let pos = 0;
-  const total = moov.byteLength;
-
-  while (pos + 8 <= total) {
-    let size = readU32(view, pos);
-    const type = String.fromCharCode(
-      view.getUint8(pos + 4),
-      view.getUint8(pos + 5),
-      view.getUint8(pos + 6),
-      view.getUint8(pos + 7),
-    );
-    let header = 8;
-    if (size === 1 && pos + 16 <= total) {
-      size = readU64(view, pos + 8);
-      header = 16;
-    } else if (size === 0) {
-      size = total - pos;
-    }
-    if (size < 8) break;
-
-    if (type === 'mvhd') {
-      const bodyOff = pos + header;
-      if (bodyOff + 1 > total) return null;
-      const version = view.getUint8(bodyOff);
-      let timescale: number;
-      let duration: number;
-      if (version === 1) {
-        if (bodyOff + 32 > total) return null;
-        timescale = readU32(view, bodyOff + 20);
-        duration = readU64(view, bodyOff + 24);
-      } else {
-        if (bodyOff + 20 > total) return null;
-        timescale = readU32(view, bodyOff + 12);
-        duration = readU32(view, bodyOff + 16);
-      }
-      return timescale > 0 ? duration / timescale : null;
-    }
-
-    pos += size;
-  }
-  return null;
-}
-
-/**
- * Walk top-level boxes using progressive File.slice reads (does not load whole file).
- */
 export async function probeMp4DurationFromFile(
   file: FileLike,
+  signal?: AbortSignal,
 ): Promise<number> {
+  let pos = 0;
+  let end = file.size;
+  let inMoov = false;
+  let base = 0;
+  let view = new DataView(new ArrayBuffer(0));
   try {
-    const fileSize = file.size;
-    let pos = 0;
-    while (pos + 8 <= fileSize) {
-      const headerBuf = await file
-        .slice(pos, Math.min(pos + 16, fileSize))
-        .arrayBuffer();
-      if (headerBuf.byteLength < 8) break;
-      const view = new DataView(headerBuf);
-      let size = readU32(view, 0);
-      const type = String.fromCharCode(
-        view.getUint8(4),
-        view.getUint8(5),
-        view.getUint8(6),
-        view.getUint8(7),
-      );
-      let header = 8;
-      if (size === 1) {
-        if (headerBuf.byteLength < 16) break;
-        size = readU64(view, 8);
-        header = 16;
-      } else if (size === 0) {
-        size = fileSize - pos;
+    // Bound the work for damaged files containing endless tiny boxes.
+    for (let boxes = 0; boxes < 256 && pos + 8 <= end; boxes++) {
+      if (signal?.aborted) return 0;
+      // Largest prefix needed: extended header + version 1 mvhd fields.
+      const required = Math.min(48, end - pos);
+      if (pos + required > base + view.byteLength) {
+        base = pos;
+        view = new DataView(
+          await file.slice(pos, Math.min(pos + WINDOW_SIZE, end)).arrayBuffer(),
+        );
+        if (view.byteLength < required) break;
       }
-      if (size < 8) break;
+      const offset = pos - base;
+      let size = view.getUint32(offset);
+      const type = view.getUint32(offset + 4);
+      const header = size === 1 ? 16 : 8;
+      if (size === 1) size = Number(view.getBigUint64(offset + 8));
+      else if (size === 0) size = end - pos;
+      if (size < header || size > end - pos) break;
 
-      if (type === 'moov') {
-        // Cap moov read — Tesla dashcam moov is typically well under 256KB
-        const moovSize = Math.min(size - header, 512 * 1024);
-        const moov = await file
-          .slice(pos + header, pos + header + moovSize)
-          .arrayBuffer();
-        const dur = mvhdDuration(moov);
-        if (dur != null && Number.isFinite(dur) && dur > 0) return dur;
-        break;
+      if (!inMoov && type === 0x6d6f6f76) {
+        // moov
+        inMoov = true;
+        end = pos + size;
+        pos += header;
+        continue;
       }
-
+      if (inMoov && type === 0x6d766864) {
+        // mvhd
+        const body = offset + header;
+        const version = view.getUint8(body);
+        if (version > 1 || size - header < (version ? 32 : 20)) break;
+        const scaleAt = body + (version ? 20 : 12);
+        const scale = view.getUint32(scaleAt);
+        const ticks = version
+          ? Number(view.getBigUint64(scaleAt + 4))
+          : view.getUint32(scaleAt + 4);
+        // All bits set denotes an unknown duration.
+        if (
+          !scale ||
+          !Number.isSafeInteger(ticks) ||
+          (!version && ticks === 0xffffffff)
+        )
+          break;
+        return ticks / scale;
+      }
       pos += size;
     }
   } catch {
-    /* fall through */
+    /* Leave unreadable or unsupported files to the metadata fallback. */
   }
   return 0;
 }
@@ -118,21 +80,29 @@ export async function probeMp4DurationFromFile(
 export function probeDurationFromUrl(
   url: string,
   timeoutMs = 8000,
+  signal?: AbortSignal,
 ): Promise<number> {
   return new Promise((resolve) => {
+    if (signal?.aborted) return resolve(0);
     const video = document.createElement('video');
     video.preload = 'metadata';
-    video.src = url;
     let settled = false;
     const done = (value: number) => {
       if (settled) return;
       settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', stop);
       video.removeAttribute('src');
       video.load();
       resolve(value);
     };
-    video.addEventListener('loadedmetadata', () => done(video.duration || 0));
-    video.addEventListener('error', () => done(0));
-    setTimeout(() => done(0), timeoutMs);
+    const stop = () => done(0);
+    const timer = setTimeout(stop, timeoutMs);
+    signal?.addEventListener('abort', stop, { once: true });
+    video.addEventListener('loadedmetadata', () =>
+      done(Number.isFinite(video.duration) ? video.duration : 0),
+    );
+    video.addEventListener('error', stop);
+    video.src = url;
   });
 }

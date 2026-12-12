@@ -9,19 +9,15 @@ export function parseClipType(path?: string): CamClip['type'] {
   }
 }
 
-const manualSavedReasons = [
-  'user_interaction_dashcam_icon_tapped',
-  'user_interaction_dashcam_launcher_action_tapped',
-];
-
 export function parseSaveType(event?: CamClipEvent): CamClip['saveType'] {
-  if (!event?.reason) {
+  if (typeof event?.reason !== 'string') {
     return;
   }
   if (event.reason === 'vehicle_auto_emergency_braking') {
     return 'aeb';
   }
-  if (manualSavedReasons.includes(event.reason)) {
+  // Icon, launcher and multifunction button saves share this prefix.
+  if (event.reason.startsWith('user_interaction_dashcam_')) {
     return 'manual';
   }
 }

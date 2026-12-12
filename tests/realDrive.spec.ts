@@ -216,10 +216,12 @@ test.describe('real TeslaCam drive', () => {
     const clips = await genClips(
       listAsFiles(ROOT, 'SavedClips').concat(listAsFiles(ROOT, 'SentryClips')),
     );
-    const byName = new Map(clips.map((c) => [c.name, c]));
+    const byDirectory = new Map(
+      clips.map((clip) => [path.dirname(clip.sourcePaths![0]), clip]),
+    );
 
     for (const dir of withEventJson) {
-      const clip = byName.get(path.basename(dir));
+      const clip = byDirectory.get(dir);
       if (!clip) continue; // folder without video files
       const raw = JSON.parse(
         fs.readFileSync(path.join(dir, 'event.json'), 'utf8'),
