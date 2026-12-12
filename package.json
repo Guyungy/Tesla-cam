@@ -1,9 +1,11 @@
 {
+  "packageManager": "pnpm@11.9.0",
   "name": "tesla-cam",
   "private": true,
   "description": "A modern Tesla Dashcam viewer for desktop",
   "author": "User",
-  "version": "1.1.0",
+  "license": "GPL-3.0-only",
+  "version": "1.2.1",
   "type": "module",
   "main": "dist-electron/main.js",
   "scripts": {
@@ -22,10 +24,18 @@
     "files": [
       "dist/**/*",
       "dist-electron/**/*",
-      "node_modules/ffmpeg-static/**/*"
+      "node_modules/ffmpeg-static/**/*",
+      "node_modules/onnxruntime-node/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "build/models",
+        "to": "models"
+      }
     ],
     "asarUnpack": [
       "node_modules/ffmpeg-static/**/*",
+      "node_modules/onnxruntime-node/**/*",
       "dist/tesla-icon.png"
     ],
     "directories": {
@@ -67,6 +77,7 @@
     "dayjs": "^1.11.13",
     "electron-squirrel-startup": "^1.0.1",
     "ffmpeg-static": "^5.3.0",
+    "onnxruntime-node": "^1.22.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "react-icons": "^5.5.0"
@@ -75,6 +86,7 @@
     "@eslint/js": "^9.29.0",
     "@playwright/test": "^1.58.0",
     "@tailwindcss/vite": "^4.0.0",
+    "@types/node": "^22.20.5",
     "@types/react": "^19.1.8",
     "@types/react-dom": "^19.1.6",
     "@vitejs/plugin-react": "^4.3.0",

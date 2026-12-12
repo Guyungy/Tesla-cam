@@ -65,6 +65,10 @@ export function App() {
     }
   });
   const inputEl = useRef<HTMLInputElement>(null);
+  const busyRef = useRef(false);
+  const handleBusyChange = useCallback((busy: boolean) => {
+    busyRef.current = busy;
+  }, []);
 
   // Auto-detect / auto-import a connected TeslaCam drive.
   const [drives, setDrives] = useState<TeslaDrive[]>([]);
@@ -73,7 +77,6 @@ export function App() {
   const activeDrive = useRef<string | undefined>(undefined);
   const [libraryId, setLibraryId] = useState(0);
   const importing = useRef<{ root?: string } | null>(null);
-  const openFolder = useCallback(() => inputEl.current?.click(), []);
 
   useEffect(() => {
     if (inputEl.current) {
@@ -94,11 +97,13 @@ export function App() {
       importing.current = token;
       try {
         const files = await source;
-        if (!files.length || token !== importing.current) return;
+        if (busyRef.current || !files.length || token !== importing.current)
+          return;
         const name =
           folderName || files[0].webkitRelativePath?.split('/')[0] || 'Unknown';
         const newClips = await genClips(files);
-        if (!newClips.length || token !== importing.current) return;
+        if (busyRef.current || !newClips.length || token !== importing.current)
+          return;
         activeDrive.current = root;
         setLibraryId((id) => id + 1);
         setClips(newClips);
@@ -188,6 +193,7 @@ export function App() {
       e.preventDefault();
       dragCountRef.current = 0;
       setDragging(false);
+      if (busyRef.current) return;
 
       const items = e.dataTransfer?.items;
       if (!items || items.length === 0) return;
@@ -227,10 +233,17 @@ export function App() {
         key={libraryId}
         items={clips}
         lastFolder={lastFolder}
-        onOpenFolder={openFolder}
-        onDeleteClip={(clip) => {
-          setClips((current) => current.filter((item) => item !== clip));
+        onOpenFolder={() => {
+          if (!busyRef.current) inputEl.current?.click();
         }}
+        onDeleteClip={(clip, replacement) => {
+          setClips((current) =>
+            current.flatMap((item) =>
+              item === clip ? (replacement ? [replacement] : []) : [item],
+            ),
+          );
+        }}
+        onBusyChange={handleBusyChange}
       />
 
       {/* Auto-imported drive indicator — hidden once its clips are loaded */}
@@ -250,6 +263,7 @@ export function App() {
 
       {/* Hidden File Input */}
       <input
+        id="teslacam-directory-input"
         className="hidden"
         style={{ display: 'none' }}
         ref={inputEl}

@@ -14,6 +14,7 @@ import {
   IoTrashOutline,
   IoVolumeHigh,
   IoVolumeMute,
+  IoWarningOutline,
 } from 'react-icons/io5';
 import { MdPictureInPicture, MdReplay } from 'react-icons/md';
 
@@ -47,6 +48,7 @@ import { Progress } from './Progress';
 import { Rate } from './Rate';
 import { Toast } from './Toast';
 import { TrackMap } from './TrackMap';
+import { TripReport } from './TripReport';
 import { useAppSettings } from './useAppSettings';
 import { useExportSettings } from './useExportSettings';
 import {
@@ -65,6 +67,9 @@ type Props = {
   onDelete?: (clip: CamClip) => Promise<DeleteResult | undefined>;
   /** Fired once when playback reaches the end of the whole clip */
   onClipEnded?: () => void;
+  /** One-shot review target supplied by the wheel candidate scanner. */
+  initialSeekSeconds?: number;
+  onExportingChange?: (busy: boolean) => void;
 };
 
 /** All 6 camera names */
@@ -112,6 +117,8 @@ export function Viewer({
   onFootageUpdate,
   onDelete,
   onClipEnded,
+  initialSeekSeconds,
+  onExportingChange,
 }: Props) {
   const { t } = useI18n();
   const { exportSettings } = useExportSettings();
@@ -206,9 +213,22 @@ export function Viewer({
   const clipPlayedSeconds = segment.startSeconds + segmentPlayedSeconds;
   const eventSeconds = calcEventSeconds(clip, footage);
 
+  // Wall-clock start of the whole footage (not the current segment), so the
+  // trip summary can place its bounds in real time.
+  const footageStartMs = useMemo(() => {
+    const first = footage.segments[0];
+    return first ? dayjs(parseTime(first.name)).valueOf() : Number.NaN;
+  }, [footage.segments]);
+
   // ── SEI telemetry (lazy extraction + playhead sample + drive windows) ──
-  const { seiSeries, hasRealMetadata, currentSEI, sampleAt, incidentMarks } =
-    useSeiTelemetry({ clip, footage, onFootageUpdate, clipPlayedSeconds });
+  const {
+    seiSeries,
+    hasRealMetadata,
+    currentSEI,
+    sampleAt,
+    unsupportedCodec,
+    incidentMarks,
+  } = useSeiTelemetry({ clip, footage, onFootageUpdate, clipPlayedSeconds });
   const stageRef = useRef<HTMLDivElement>(null);
   const labelsRef = useRef<HTMLCanvasElement>(null);
 
@@ -306,11 +326,15 @@ export function Viewer({
   // ── Auto-seek: open event clips just before the recorded moment ──
   // calcEventSeconds already includes the pre-roll (AEB −3s, others −5s).
   useEffect(() => {
+    if (initialSeekSeconds !== undefined) {
+      seek(initialSeekSeconds);
+      return;
+    }
     if (!appSettings.autoSeekEvent) return;
     if (eventSeconds === undefined || eventSeconds <= 0) return;
     seek(eventSeconds);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []); // Once per clip (Viewer remounts per clip via key)
+  }, []); // Once per clip/review target (Viewer remounts via key)
 
   // ── Sentry focus: the event.json `camera` field says which camera fired ──
   // Mapping per community-documented TeslaCam values; unknown values fall
@@ -329,16 +353,13 @@ export function Viewer({
   }, [clip.type, clip.event?.camera, footage.segments]);
 
   // ── View Type (sentry trigger camera > user preference > default) ──
-  const defaultView: ViewType = hasPillarCams ? 'grid6' : 'grid4';
+  const defaultView: ViewType = 'grid6';
   const [viewType, setViewTypeState] = useState<ViewType>(() => {
     if (appSettings.sentryCameraFocus && sentryCam) return sentryCam;
     const preferred = appSettings.preferredView;
     if (!preferred) return defaultView;
     // Pillar-cam layouts fall back gracefully when the clip lacks those cams
-    if (
-      !hasPillarCams &&
-      (preferred === 'grid6' || preferred.includes('pillar'))
-    ) {
+    if (!hasPillarCams && preferred.includes('pillar')) {
       return defaultView;
     }
     return preferred;
@@ -351,26 +372,36 @@ export function Viewer({
     [setAppSettings],
   );
 
-  // ── Re-sync after a layout switch ──
-  // Cameras moving between the visible grid and the hidden container are
-  // remounted (different parents → fresh <video> at currentTime 0), which
-  // desynchronizes the multi-camera grid. Re-seek the playhead so the new
-  // elements come back in sync — the seekTask effect applies the target to
-  // not-yet-loaded videos once their metadata arrives.
-  const prevViewTypeRef = useRef(viewType);
-  useEffect(() => {
-    if (prevViewTypeRef.current === viewType) return;
-    prevViewTypeRef.current = viewType;
-    if (footage.segments.length > 0) seek(clipPlayedSeconds);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [viewType]);
-
   const isSingleView = !viewType.startsWith('grid');
+
+  const cells = useMemo(() => cameraCells(viewType, 100, 100), [viewType]);
+  const toggleCameraZoom = useCallback(
+    (cam: CamName) => {
+      const current = cells
+        .map(({ cam }) => refMap[cam].current)
+        .filter(
+          (video): video is HTMLVideoElement =>
+            !!video && video.readyState >= 1,
+        );
+      const seconds = current.length
+        ? Math.max(...current.map((video) => video.currentTime))
+        : segmentPlayedSeconds;
+      setSeekTask({ index: segmentIndex, seconds });
+      setViewType(isSingleView ? 'grid6' : cam);
+    },
+    [
+      cells,
+      refMap,
+      segmentPlayedSeconds,
+      segmentIndex,
+      setViewType,
+      isSingleView,
+    ],
+  );
 
   // Filter layout options based on available cameras
   const availableLayouts = useMemo(() => {
     return LAYOUT_OPTIONS.filter((opt) => {
-      if (opt.id === 'grid6' && !hasPillarCams) return false;
       if (opt.id === 'left_pillar' && !hasPillarCams) return false;
       if (opt.id === 'right_pillar' && !hasPillarCams) return false;
       return true;
@@ -402,7 +433,6 @@ export function Viewer({
     [t],
   );
 
-  const cells = useMemo(() => cameraCells(viewType, 100, 100), [viewType]);
   useLayoutEffect(() => {
     const canvas = labelsRef.current;
     if (!canvas) return;
@@ -525,6 +555,29 @@ export function Viewer({
     t,
     setToastMsg,
   });
+
+  const quickExportEvent = useCallback(() => {
+    if (eventSeconds === undefined || exporting) return;
+    const startSeconds = Math.max(0, eventSeconds - 10);
+    const endSeconds = Math.min(footage.duration, eventSeconds + 10);
+    setExportIn(startSeconds);
+    setExportOut(endSeconds);
+    void exportCurrentView({
+      startSeconds,
+      durationSeconds: endSeconds - startSeconds,
+    });
+  }, [
+    eventSeconds,
+    exporting,
+    footage.duration,
+    setExportIn,
+    setExportOut,
+    exportCurrentView,
+  ]);
+  useEffect(() => {
+    onExportingChange?.(exporting);
+    return () => onExportingChange?.(false);
+  }, [exporting, onExportingChange]);
 
   // ── Keyboard Shortcuts ──
   const handleKeyboardControl = useCallback(
@@ -702,9 +755,7 @@ export function Viewer({
         onChangeState={handleChangeState}
         unique={cam}
         index={segmentIndex}
-        onDoubleClick={() =>
-          setViewType(isSingleView ? (hasPillarCams ? 'grid6' : 'grid4') : cam)
-        }
+        onDoubleClick={() => toggleCameraZoom(cam)}
       />
     ),
     [
@@ -716,10 +767,35 @@ export function Viewer({
       handleChangeState,
       segmentIndex,
       refMap,
-      hasPillarCams,
-      setViewType,
+      toggleCameraZoom,
     ],
   );
+
+  const hasExportRange =
+    exportIn !== undefined && exportOut !== undefined && exportOut > exportIn;
+  const exportStart = hasExportRange ? exportIn : clipPlayedSeconds;
+  const exportRange = `${formatExportPoint(exportStart)}–${formatExportPoint(exportStart + exportableSeconds)}`;
+  const exportView =
+    LAYOUT_OPTIONS.find((option) => option.id === viewType)?.label ?? viewType;
+  const exportResolution =
+    exportSettings.videoMaxWidth === 3840
+      ? '4K'
+      : `${exportSettings.videoMaxWidth}px`;
+  const [activeExportDetails, setActiveExportDetails] = useState<{
+    range: string;
+    view: string;
+    resolution: string;
+    duration: number;
+  }>();
+  const shownExportDetails =
+    exporting && activeExportDetails
+      ? activeExportDetails
+      : {
+          range: exportRange,
+          view: exportView,
+          resolution: exportResolution,
+          duration: exportableSeconds,
+        };
 
   return (
     <div className="animate-fade-in relative flex h-full min-h-0 flex-col gap-3">
@@ -727,13 +803,17 @@ export function Viewer({
       <ExportModal
         open={exporting}
         progress={exportProgress}
+        clipName={clip.name}
+        range={shownExportDetails.range}
+        view={shownExportDetails.view}
+        resolution={shownExportDetails.resolution}
         frameCount={exportFrameCount}
         eta={exportEta}
         encoding={exportEncoding}
         onCancel={cancelExport}
       />
 
-      <div className="absolute top-6 right-6 z-20 flex items-center gap-2">
+      <div className="absolute top-7 right-6 z-20 flex items-center gap-2">
         {mapLinks.map((link) => (
           <a
             key={link.provider}
@@ -784,20 +864,28 @@ export function Viewer({
         <TrackMap data={seiSeries} playedSeconds={clipPlayedSeconds} />
 
         <div ref={stageRef} className="absolute inset-0">
-          {cells.map(({ cam, x, y, width, height }) => (
-            <div
-              key={cam}
-              className="absolute"
-              style={{
-                left: x + '%',
-                top: y + '%',
-                width: width + '%',
-                height: height + '%',
-              }}
-            >
-              {renderPlayer(cam)}
-            </div>
-          ))}
+          {/* Keep every camera mounted across layout changes so seeking and playback stay in sync. */}
+          {ALL_CAMS.map((cam) => {
+            const cell = cells.find((c) => c.cam === cam);
+            return (
+              <div
+                key={cam}
+                className={cell ? 'absolute' : 'hidden'}
+                style={
+                  cell
+                    ? {
+                        left: cell.x + '%',
+                        top: cell.y + '%',
+                        width: cell.width + '%',
+                        height: cell.height + '%',
+                      }
+                    : undefined
+                }
+              >
+                {renderPlayer(cam)}
+              </div>
+            );
+          })}
           {!isSingleView && (
             <canvas
               ref={labelsRef}
@@ -805,25 +893,15 @@ export function Viewer({
             />
           )}
         </div>
-
-        {/* Hidden players for cameras not in current layout (keep them mounted for sync) */}
-        <div className="hidden">
-          {ALL_CAMS.filter((c) => !cells.some((cell) => cell.cam === c)).map(
-            (cam) => (
-              <Player
-                key={`hidden-${cam}`}
-                videoRef={refMap[cam]}
-                url={segment[cam]}
-                playing={playing}
-                playbackRate={playbackRate}
-                onChangeState={handleChangeState}
-                unique={cam}
-                index={segmentIndex}
-              />
-            ),
-          )}
-        </div>
       </div>
+
+      {/* Codec notice — explains an empty dashboard instead of leaving it ambiguous */}
+      {unsupportedCodec && (
+        <div className="glass-panel flex items-start gap-2 rounded-xl border border-amber-400/25 px-3.5 py-2 text-[11px] leading-relaxed text-amber-200/90">
+          <IoWarningOutline className="mt-px shrink-0" size={14} />
+          <span>{t('viewer.codecUnsupported')}</span>
+        </div>
+      )}
 
       {/* Driving telemetry strip */}
       <Dashboard
@@ -831,6 +909,9 @@ export function Viewer({
         timeText={formatTime}
         locationText={locationText}
       />
+
+      {/* Trip summary stays in the document flow so it never covers a camera. */}
+      <TripReport data={seiSeries} startTimeMs={footageStartMs} />
 
       {/* View Switcher */}
       <div className="flex flex-wrap justify-center gap-1.5">
@@ -871,6 +952,33 @@ export function Viewer({
           <span>{formatDuration(footage.duration)}</span>
         </div>
 
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-1 border-t border-white/5 pt-3 text-[11px] text-neutral-400">
+          <span>
+            <span className="text-neutral-500">{t('export.range')}</span>{' '}
+            <span className="ml-1 font-medium text-neutral-200 tabular-nums">
+              {shownExportDetails.range}
+            </span>
+          </span>
+          <span>
+            <span className="text-neutral-500">{t('export.duration')}</span>{' '}
+            <span className="ml-1 font-medium text-neutral-200 tabular-nums">
+              {formatDuration(shownExportDetails.duration)}
+            </span>
+          </span>
+          <span>
+            <span className="text-neutral-500">{t('export.view')}</span>{' '}
+            <span className="ml-1 font-medium text-neutral-200">
+              {shownExportDetails.view}
+            </span>
+          </span>
+          <span>
+            <span className="text-neutral-500">{t('export.resolution')}</span>{' '}
+            <span className="ml-1 font-medium text-neutral-200">
+              {shownExportDetails.resolution}
+            </span>
+          </span>
+        </div>
+
         {/* Buttons */}
         <div className="flex items-center justify-between">
           {/* Left: Export Tools */}
@@ -884,9 +992,9 @@ export function Viewer({
                     ? 'bg-brand-primary/20 text-brand-primary'
                     : 'text-neutral-500 hover:text-neutral-300',
                 )}
-                title="Set In point (I)"
+                title={t('export.setIn')}
               >
-                IN {formatExportPoint(exportIn)}
+                {t('export.in')} {formatExportPoint(exportIn)}
               </button>
               <button
                 onClick={markExportOut}
@@ -896,9 +1004,9 @@ export function Viewer({
                     ? 'bg-brand-primary/20 text-brand-primary'
                     : 'text-neutral-500 hover:text-neutral-300',
                 )}
-                title="Set Out point (O)"
+                title={t('export.setOut')}
               >
-                OUT {formatExportPoint(exportOut)}
+                {t('export.out')} {formatExportPoint(exportOut)}
               </button>
               {(exportIn !== undefined || exportOut !== undefined) && (
                 <button
@@ -914,12 +1022,30 @@ export function Viewer({
               )}
             </div>
             <button
-              onClick={exportCurrentView}
+              onClick={() => {
+                setActiveExportDetails({
+                  range: exportRange,
+                  view: exportView,
+                  resolution: exportResolution,
+                  duration: exportableSeconds,
+                });
+                void exportCurrentView();
+              }}
               disabled={exporting || exportableSeconds <= 0}
               className="bg-brand-primary disabled:hover:bg-brand-primary flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs text-white transition-colors hover:bg-red-600 disabled:opacity-50"
             >
               {exporting ? t('viewer.exporting') : t('viewer.exportClip')}
             </button>
+            {eventSeconds !== undefined && (
+              <button
+                onClick={quickExportEvent}
+                disabled={exporting}
+                className="rounded-lg border border-amber-400/25 bg-amber-400/10 px-3 py-1.5 text-xs text-amber-200 transition-colors hover:bg-amber-400/15 disabled:opacity-50"
+                title={t('viewer.quickExportEventHint')}
+              >
+                {t('viewer.quickExportEvent')}
+              </button>
+            )}
           </div>
 
           {/* Center: Playback */}

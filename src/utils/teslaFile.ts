@@ -8,6 +8,7 @@ export type TeslaDrive = { root: string; label: string };
 export type TeslaFileEntry = {
   name: string;
   size: number;
+  lastModified?: number;
   relPath: string;
   absPath: string;
   mime: string;
@@ -27,6 +28,7 @@ export function teslacamUrl(absPath: string): string {
 export class TeslaFile implements FileLike {
   name: string;
   size: number;
+  lastModified?: number;
   type: string;
   webkitRelativePath: string;
   /** Absolute path on disk (used by delete + compose export). */
@@ -37,6 +39,7 @@ export class TeslaFile implements FileLike {
   constructor(entry: TeslaFileEntry) {
     this.name = entry.name;
     this.size = entry.size;
+    this.lastModified = entry.lastModified;
     this.type = entry.mime;
     this.webkitRelativePath = entry.relPath;
     this.path = entry.absPath;

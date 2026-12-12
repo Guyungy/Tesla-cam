@@ -4,6 +4,29 @@ import type {
   ComposeExportRequest,
   ComposeProgressEvent,
 } from './composeTypes.js';
+import type {
+  VisionScanProgress,
+  VisionScanRequest,
+  VisionScanResult,
+} from './visionTypes.js';
+
+// Accept only native picker files and paths from main-process drive listings.
+const selectedFiles = new Map<string, string>();
+function getSelectedPath(file: File): string {
+  const resolved = webUtils.getPathForFile(file);
+  if (resolved) {
+    const version = `${file.size}:${file.lastModified}`;
+    if (selectedFiles.get(resolved) !== version) {
+      selectedFiles.set(resolved, version);
+      ipcRenderer.send('authorize-source-file', {
+        path: resolved,
+        size: file.size,
+        lastModified: file.lastModified,
+      });
+    }
+  }
+  return resolved;
+}
 
 contextBridge.exposeInMainWorld('electronAPI', {
   minimize: () => ipcRenderer.send('window-minimize'),
@@ -15,14 +38,56 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.invoke('save-file', { name, buffer }),
   showItemInFolder: (path: string) =>
     ipcRenderer.invoke('show-item-in-folder', path),
-  getPathForFile: (file: File) => webUtils.getPathForFile(file),
-  trashFiles: (paths: string[], clipName: string) =>
-    ipcRenderer.invoke('trash-files', { paths, clipName }),
+  getPathForFile: getSelectedPath,
+  trashFiles: (paths: string[], clipName: string, locale?: string) => {
+    if (
+      !Array.isArray(paths) ||
+      !paths.length ||
+      paths.some((p) => !selectedFiles.has(p))
+    ) {
+      return Promise.resolve({
+        ok: false,
+        error: 'Files were not selected in this window',
+      });
+    }
+    return ipcRenderer.invoke('trash-files', { paths, clipName, locale });
+  },
+
+  // SEI telemetry cache (renderer extracts, main process persists)
+  seiCacheRead: (key: string): Promise<unknown> =>
+    ipcRenderer.invoke('sei-cache-read', { key }),
+  seiCacheWrite: (key: string, points: unknown): Promise<unknown> =>
+    ipcRenderer.invoke('sei-cache-write', { key, points }),
+  seiCacheDelete: (key: string): Promise<unknown> =>
+    ipcRenderer.invoke('sei-cache-delete', { key }),
+  seiCacheClear: (): Promise<unknown> => ipcRenderer.invoke('sei-cache-clear'),
+
+  // Offline left-wheel visual candidate scan
+  visionScanStart: (payload: VisionScanRequest): Promise<VisionScanResult> =>
+    ipcRenderer.invoke('vision-scan-start', payload),
+  visionScanCancel: (sessionId: string) =>
+    ipcRenderer.send('vision-scan-cancel', { sessionId }),
+  visionThumbnail: (
+    filePath: string,
+    seconds: number,
+  ): Promise<string | null> =>
+    ipcRenderer.invoke('vision-thumbnail', { filePath, seconds }),
+  onVisionScanProgress: (callback: (data: VisionScanProgress) => void) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      data: VisionScanProgress,
+    ) => callback(data);
+    ipcRenderer.on('vision-scan-progress', listener);
+    return () => ipcRenderer.removeListener('vision-scan-progress', listener);
+  },
 
   // Auto-detect / auto-import a connected TeslaCam drive
   detectTeslacamDrives: () => ipcRenderer.invoke('teslacam:detect'),
-  listTeslacamFiles: (root: string) =>
-    ipcRenderer.invoke('teslacam:list', root),
+  listTeslacamFiles: async (root: string) => {
+    const entries = await ipcRenderer.invoke('teslacam:list', root);
+    for (const entry of entries) selectedFiles.set(entry.absPath, 'drive');
+    return entries;
+  },
   onTeslacamChanged: (callback: (roots: string[]) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, roots: string[]) =>
       callback(roots);

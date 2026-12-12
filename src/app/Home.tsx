@@ -7,186 +7,208 @@ import { TitleBar } from '../components/TitleBar';
 import { Toast } from '../components/Toast';
 import { TslMark } from '../components/TslMark';
 import { useAppSettings } from '../components/useAppSettings';
+import { WheelScan } from '../components/WheelScan';
 import { useI18n } from '../i18n';
 import {
   type CamClip,
-  type CamFootage,
+  clipIdentity,
+  deleteCachedSei,
+  type DeleteResult,
   deleteResultToast,
+  footageCacheKey,
   genFootage,
+  reconcileDeletedClip,
   revokeFootage,
 } from '../utils';
+import { type ClipSelection, createClipLoader } from '../utils/clipLoader';
 
 type Props = {
   items: CamClip[];
   lastFolder?: string | null;
   onOpenFolder: () => void;
-  onDeleteClip: (clip: CamClip) => void;
+  onDeleteClip: (clip: CamClip, replacement?: CamClip) => void;
+  onBusyChange: (busy: boolean) => void;
 };
 
-export function Home({ items, lastFolder, onOpenFolder, onDeleteClip }: Props) {
-  const { t } = useI18n();
+export function Home({
+  items,
+  lastFolder,
+  onOpenFolder,
+  onDeleteClip,
+  onBusyChange,
+}: Props) {
+  const { t, locale } = useI18n();
   const { appSettings } = useAppSettings();
-  const [clip, setClip] = useState<CamClip>();
-  const [footage, setFootage] = useState<CamFootage>();
-  const [loadProgress, setLoadProgress] = useState<{
-    current: number;
-    total: number;
-  }>();
-  const [toastMsg, setToastMsg] = useState<string | null>(null);
-  // Stable identity — an inline closure would re-arm Toast's timer on every
-  // Home render, so a toast set during playback would never auto-dismiss.
-  const closeToast = useCallback(() => setToastMsg(null), []);
-
-  const waitForUiRelease = () =>
-    new Promise<void>((resolve) => {
-      requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+  const [selection, setSelection] = useState<ClipSelection>({ revision: 0 });
+  const loaderRef = useRef<ReturnType<typeof createClipLoader> | null>(null);
+  if (!loaderRef.current)
+    loaderRef.current = createClipLoader({
+      generate: genFootage,
+      release: revokeFootage,
+      change: setSelection,
     });
-
-  const clipRef = useRef<CamClip | undefined>(undefined);
-  const footageRef = useRef<CamFootage | undefined>(undefined);
-  const pendingLoad = useRef<AbortController | undefined>(undefined);
-
-  const releaseClip = useCallback(() => {
-    pendingLoad.current?.abort();
-    revokeFootage(footageRef.current);
-    footageRef.current = undefined;
-    clipRef.current = undefined;
+  const loader = loaderRef.current;
+  const { clip, footage, progress: loadProgress, revision } = selection;
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const closeToast = useCallback(() => setToastMsg(null), []);
+  const [reviewSeek, setReviewSeek] = useState<{
+    clipName: string;
+    seconds: number;
+    nonce: number;
+  }>();
+  const deletingRef = useRef(false);
+  const exportingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+  const visibleRef = useRef(items);
+  const handleVisibleItems = useCallback((visible: CamClip[]) => {
+    visibleRef.current = visible;
   }, []);
-  useEffect(() => releaseClip, [releaseClip]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loader.dispose();
+      onBusyChange(false);
+    };
+  }, [loader, onBusyChange]);
+  useEffect(() => {
+    if (selection.error) setToastMsg(t('toast.loadFailed'));
+  }, [selection.error, t]);
 
   const loadClip = useCallback(
     async (item: CamClip) => {
-      if (item === clipRef.current) return;
-      releaseClip();
-      const controller = new AbortController();
-      pendingLoad.current = controller;
-      const { signal } = controller;
-      clipRef.current = item;
-      setClip(item);
-      setFootage(undefined);
-      setLoadProgress({ current: 0, total: item.videos.length });
-
-      const res = await genFootage(
-        item.videos,
-        (current, total) => {
-          if (!signal.aborted) setLoadProgress({ current, total });
-        },
-        signal,
-      );
-      if (signal.aborted) {
-        revokeFootage(res);
-        return;
-      }
-      footageRef.current = res;
-      setLoadProgress(undefined);
-      setFootage(res);
+      if (deletingRef.current || exportingRef.current) return;
+      await loader.select(item);
     },
-    [releaseClip],
+    [loader],
   );
-
-  const itemsRef = useRef(items);
-  itemsRef.current = items;
-  const deletingRef = useRef(false);
-
-  /** Select the clip `offset` positions away in sidebar order (newest first). */
-  const selectRelativeClip = useCallback(
-    (offset: number) => {
-      const list = itemsRef.current;
-      if (list.length === 0) return;
-      const cur = clipRef.current;
-      if (!cur) {
-        loadClip(list[0]);
-        return;
-      }
-      const idx = list.indexOf(cur);
-      if (idx < 0) return;
-      const next = list[idx + offset];
-      if (next) loadClip(next);
+  const reviewWheelCandidate = useCallback(
+    async (item: CamClip, seconds: number) => {
+      setReviewSeek({ clipName: item.name, seconds, nonce: Date.now() });
+      await loadClip(item);
     },
     [loadClip],
   );
+  const selectRelativeClip = useCallback(
+    (offset: number) => {
+      const list = visibleRef.current;
+      const current = loader.current().clip;
+      const idx = current ? list.indexOf(current) : -1;
+      const next = current ? list[idx + offset] : list[0];
+      if (next && (!current || idx >= 0)) void loadClip(next);
+    },
+    [loader, loadClip],
+  );
 
-  // ── Keyboard: ↑/↓ navigate clips; Delete = triage flow (delete + next) ──
+  const handleDeleteClip = async (
+    item: CamClip,
+  ): Promise<DeleteResult | undefined> => {
+    const api = window.electronAPI;
+    if (!api?.trashFiles || deletingRef.current || exportingRef.current) return;
+    if (!itemsRef.current.includes(item)) return;
+    deletingRef.current = true;
+    onBusyChange(true);
+    const previous = loader.current().clip;
+    const active = previous === item;
+    const visibleBefore = visibleRef.current;
+    const index = visibleBefore.indexOf(item);
+    if (active) {
+      loader.reset();
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      );
+    }
+    try {
+      const result = await api.trashFiles(
+        item.sourcePaths || [],
+        item.name,
+        locale,
+      );
+      if (!mountedRef.current) return result;
+      if (!result.ok || !result.removedPaths?.length) {
+        if (active) await loader.select(item, true);
+        if (!result.canceled)
+          setToastMsg(
+            t('toast.deleteFailed', {
+              error: result.error || t('toast.deleteNoChanges'),
+            }),
+          );
+        return result;
+      }
+      const replacement = reconcileDeletedClip(item, result.removedPaths);
+      onDeleteClip(item, replacement);
+      void deleteCachedSei(footageCacheKey(item));
+      if (active) {
+        if (replacement) await loader.select(replacement, true);
+        else {
+          const remaining = visibleBefore.filter(
+            (c) => c !== item && itemsRef.current.includes(c),
+          );
+          const next =
+            remaining[Math.min(Math.max(index, 0), remaining.length - 1)];
+          if (next) await loader.select(next, true);
+        }
+      }
+      const toast = deleteResultToast(result);
+      setToastMsg(t(toast.key, toast.params));
+      return result;
+    } catch (error) {
+      const result = {
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      };
+      if (mountedRef.current) {
+        if (active) await loader.select(item, true);
+        setToastMsg(t('toast.deleteFailed', { error: result.error }));
+      }
+      return result;
+    } finally {
+      deletingRef.current = false;
+      if (mountedRef.current) onBusyChange(exportingRef.current);
+    }
+  };
+  const deleteClipRef = useRef(handleDeleteClip);
+  deleteClipRef.current = handleDeleteClip;
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      const target = event.target as HTMLElement | null;
-      if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName))
+      const target = event.target instanceof Element ? event.target : null;
+      if (
+        deletingRef.current ||
+        exportingRef.current ||
+        event.defaultPrevented ||
+        target?.closest(
+          'input, textarea, select, button, [contenteditable="true"], [role="dialog"]',
+        )
+      )
         return;
-      if (event.code === 'ArrowUp') {
+      if (event.code === 'ArrowUp' || event.code === 'ArrowDown') {
         event.preventDefault();
-        selectRelativeClip(-1);
-      } else if (event.code === 'ArrowDown') {
-        event.preventDefault();
-        selectRelativeClip(1);
+        selectRelativeClip(event.code === 'ArrowUp' ? -1 : 1);
       } else if (event.code === 'Delete') {
-        // Confirmation still happens in the native dialog; deletion then
-        // auto-selects the next clip, so triage is a pure keyboard loop.
         event.preventDefault();
-        const cur = clipRef.current;
-        if (!cur || deletingRef.current) return;
-        deletingRef.current = true;
-        deleteClipRef.current(cur)?.finally(() => {
-          deletingRef.current = false;
-        });
+        const current = loader.current().clip;
+        if (current) void deleteClipRef.current(current);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selectRelativeClip]);
-
-  // ── Auto-advance to the next clip when the current one ends ──
+  }, [loader, selectRelativeClip]);
   const handleClipEnded = useCallback(() => {
-    if (!appSettings.autoAdvance) return;
-    selectRelativeClip(1);
+    if (appSettings.autoAdvance) selectRelativeClip(1);
   }, [appSettings.autoAdvance, selectRelativeClip]);
-
-  const handleDeleteClip = async (item: CamClip) => {
-    if (!window.electronAPI?.trashFiles) return;
-
-    const deletingActiveClip = item === clip;
-    if (deletingActiveClip) {
-      setClip(undefined);
-      releaseClip();
-      setFootage(undefined);
-      await waitForUiRelease();
-    }
-
-    const result = await window.electronAPI.trashFiles(
-      item.sourcePaths || [],
-      item.name,
-    );
-    if (!result.ok) {
-      if (!result.canceled)
-        setToastMsg(
-          t('toast.deleteFailed', { error: result.error || 'unknown' }),
-        );
-      if (deletingActiveClip) {
-        await loadClip(item);
-      }
-      return result;
-    }
-
-    const deletedIndex = items.indexOf(item);
-    onDeleteClip(item);
-
-    // Select the clip that took the deleted one's place (i.e. the next one
-    // in sidebar order) — this is what makes keyboard triage flow.
-    const remaining = items.filter((current) => current !== item);
-    if (remaining.length > 0) {
-      const nextClip =
-        remaining[Math.min(Math.max(deletedIndex, 0), remaining.length - 1)];
-      await loadClip(nextClip);
-    } else {
-      setClip(undefined);
-    }
-
-    const toast = deleteResultToast(result);
-    setToastMsg(t(toast.key, toast.params));
-    return result;
+  const openFolder = () => {
+    if (!deletingRef.current && !exportingRef.current) onOpenFolder();
   };
-
-  const deleteClipRef = useRef(handleDeleteClip);
-  deleteClipRef.current = handleDeleteClip;
+  const handleExportingChange = useCallback(
+    (busy: boolean) => {
+      exportingRef.current = busy;
+      onBusyChange(busy || deletingRef.current);
+    },
+    [onBusyChange],
+  );
 
   return (
     <div className="bg-surface-base flex h-screen w-screen flex-col overflow-hidden text-gray-200">
@@ -197,34 +219,34 @@ export function Home({ items, lastFolder, onOpenFolder, onDeleteClip }: Props) {
           items={items}
           activeClip={clip}
           onSelect={loadClip}
-          onOpenFolder={onOpenFolder}
+          onOpenFolder={openFolder}
+          onVisibleItemsChange={handleVisibleItems}
         />
-
         <div className="from-surface-base relative flex flex-1 flex-col overflow-hidden bg-gradient-to-br to-[#111]">
           <div className="pointer-events-none absolute inset-x-0 top-0 z-10 h-24 bg-gradient-to-b from-black/50 to-transparent" />
-
+          <WheelScan items={items} onReview={reviewWheelCandidate} />
           {clip ? (
             footage ? (
-              footage.segments.length === 0 ? (
-                <div className="flex flex-1 items-center justify-center">
-                  <div className="flex flex-col items-center gap-2 text-sm text-neutral-500">
-                    <span>{t('home.noRecognizedVideos')}</span>
-                  </div>
+              <div className="flex h-full min-h-0 w-full flex-col">
+                <div className="animate-fade-in flex min-h-0 flex-1 flex-col justify-center p-4 delay-100">
+                  <Viewer
+                    key={`${clipIdentity(clip)}:${revision}:${reviewSeek?.clipName === clip.name ? reviewSeek.nonce : 0}`}
+                    clip={clip}
+                    footage={footage}
+                    initialSeekSeconds={
+                      reviewSeek?.clipName === clip.name
+                        ? reviewSeek.seconds
+                        : undefined
+                    }
+                    onFootageUpdate={(next) =>
+                      loader.update(clip, revision, next)
+                    }
+                    onDelete={handleDeleteClip}
+                    onExportingChange={handleExportingChange}
+                    onClipEnded={handleClipEnded}
+                  />
                 </div>
-              ) : (
-                <div className="flex h-full min-h-0 w-full flex-col">
-                  <div className="animate-fade-in flex min-h-0 flex-1 flex-col justify-center p-4 delay-100">
-                    <Viewer
-                      key={clip.id}
-                      clip={clip}
-                      footage={footage}
-                      onFootageUpdate={setFootage}
-                      onDelete={handleDeleteClip}
-                      onClipEnded={handleClipEnded}
-                    />
-                  </div>
-                </div>
-              )
+              </div>
             ) : (
               <div className="flex flex-1 items-center justify-center">
                 <div className="flex flex-col items-center gap-4">
@@ -270,7 +292,7 @@ export function Home({ items, lastFolder, onOpenFolder, onDeleteClip }: Props) {
                 </div>
                 {lastFolder && items.length === 0 && (
                   <button
-                    onClick={onOpenFolder}
+                    onClick={openFolder}
                     className="mt-2 flex flex-col items-center gap-1 rounded-xl border border-white/10 bg-white/[0.03] px-6 py-3 text-neutral-500 transition-colors hover:border-white/20 hover:bg-white/[0.05] hover:text-neutral-300"
                   >
                     <span className="text-xs tracking-wider uppercase">

@@ -1,10 +1,13 @@
+import { isCameraVideo } from './clipIdentity';
 import {
   probeDurationFromUrl,
   probeMp4DurationFromFile,
 } from './probeMp4Duration';
+import { footageCacheKey, readCachedSei, writeCachedSei } from './seiCache';
 import type { SeiWorkerResponse } from './seiWorker';
 import { isTeslaFile, mediaUrlFor } from './teslaFile';
 import type {
+  CamClip,
   CamFootage,
   CamName,
   CamSegment,
@@ -36,7 +39,8 @@ async function runPool<T>(
 }
 
 function resolveCamName(fileName: string): CamName | undefined {
-  const restName = fileName.slice(20);
+  if (!isCameraVideo(fileName)) return undefined;
+  const restName = fileName.slice(20).toLowerCase();
   if (restName.startsWith('front')) return 'front';
   if (restName.startsWith('back')) return 'back';
   if (restName.startsWith('left_repeater')) return 'left';
@@ -56,65 +60,71 @@ export async function genFootage(
   signal?: AbortSignal,
 ): Promise<CamFootage> {
   const urls: string[] = [];
-  const map: Record<string, CamSegment> = {};
+  try {
+    const map: Record<string, CamSegment> = {};
 
-  // Create media URLs synchronously (cheap); probe durations in parallel.
-  type Job = {
-    file: FileLike;
-    camName: CamName;
-    segName: string;
-    fileURL: string;
-  };
-  const jobs: Job[] = [];
+    // Create media URLs synchronously (cheap); probe durations in parallel.
+    type Job = {
+      file: FileLike;
+      camName: CamName;
+      segName: string;
+      fileURL: string;
+    };
+    const jobs: Job[] = [];
 
-  for (const file of files) {
-    const camName = resolveCamName(file.name);
-    if (!camName) continue;
-    const segName = file.name.slice(0, 19);
-    if (!map[segName]) {
-      map[segName] = { name: segName, duration: 0, startSeconds: 0 };
+    for (const file of files) {
+      const camName = resolveCamName(file.name);
+      if (!camName) continue;
+      const segName = file.name.slice(0, 19);
+      if (!map[segName]) {
+        map[segName] = { name: segName, duration: 0, startSeconds: 0 };
+      }
+      // Path-backed files stream via teslacam://; picker files get a blob URL.
+      const fileURL = mediaUrlFor(file);
+      urls.push(fileURL);
+      map[segName][camName] = fileURL;
+      jobs.push({ file, camName, segName, fileURL });
     }
-    // Path-backed files stream via teslacam://; picker files get a blob URL.
-    const fileURL = mediaUrlFor(file);
-    urls.push(fileURL);
-    map[segName][camName] = fileURL;
-    jobs.push({ file, camName, segName, fileURL });
-  }
 
-  await runPool(
-    jobs,
-    CONCURRENCY,
-    async (job) => {
-      let duration = await probeMp4DurationFromFile(job.file, signal);
-      if (!(duration > 0)) {
-        duration = await probeDurationFromUrl(job.fileURL, undefined, signal);
-      }
-      if (duration > 0) {
-        const seg = map[job.segName];
-        if (!seg.duration || duration > seg.duration) {
-          seg.duration = duration;
+    await runPool(
+      jobs,
+      CONCURRENCY,
+      async (job) => {
+        let duration = await probeMp4DurationFromFile(job.file, signal);
+        if (!(duration > 0)) {
+          duration = await probeDurationFromUrl(job.fileURL, undefined, signal);
         }
-      }
-    },
-    signal,
-    onProgress,
-  );
+        if (duration > 0) {
+          const seg = map[job.segName];
+          if (!seg.duration || duration > seg.duration) {
+            seg.duration = duration;
+          }
+        }
+      },
+      signal,
+      onProgress,
+    );
 
-  // Fallback duration for segments that still have 0 (use 60s like Python path)
-  for (const seg of Object.values(map)) {
-    if (!(seg.duration > 0)) seg.duration = 60;
+    // Fallback duration for segments that still have 0 (use 60s like Python path)
+    for (const seg of Object.values(map)) {
+      if (!(seg.duration > 0)) seg.duration = 60;
+    }
+
+    const segments = Object.values(map);
+    segments.sort((a, b) => a.name.localeCompare(b.name));
+
+    let duration = 0;
+    segments.forEach((i) => {
+      i.startSeconds = duration;
+      duration += i.duration;
+    });
+
+    return { segments, duration, urls, signal };
+  } catch (error) {
+    for (const url of urls)
+      if (url.startsWith('blob:')) URL.revokeObjectURL(url);
+    throw error;
   }
-
-  const segments = Object.values(map);
-  segments.sort((a, b) => a.name.localeCompare(b.name));
-
-  let duration = 0;
-  segments.forEach((i) => {
-    i.startSeconds = duration;
-    duration += i.duration;
-  });
-
-  return { segments, duration, urls, signal };
 }
 
 /** Extract one segment's SEI on a dedicated worker (off the main thread). */
@@ -177,7 +187,7 @@ export async function extractFootageSEI(
   const frontFiles: Record<string, FileLike> = {};
   for (const file of files) {
     const name = file.name.slice(0, 19);
-    const restName = file.name.slice(20);
+    const restName = file.name.slice(20).toLowerCase();
     if (restName.startsWith('front')) {
       frontFiles[name] = file;
     }
@@ -254,6 +264,24 @@ export async function extractFootageSEI(
   if (signal?.aborted) return;
   allDataPoints.sort((a, b) => a.offsetSeconds - b.offsetSeconds);
   return allDataPoints.length > 0 ? allDataPoints : undefined;
+}
+
+/**
+ * Extract a clip's SEI series, reusing the cache when these exact files have
+ * already been decoded. Extraction is deterministic for a given set of files,
+ * so a hit is always equivalent to a fresh parse — it just skips the NAL walk.
+ */
+export async function loadFootageSEI(
+  clip: CamClip,
+  footage: CamFootage,
+): Promise<SEIDataPoint[] | undefined> {
+  const key = footageCacheKey(clip);
+  const cached = await readCachedSei(key);
+  if (cached) return cached;
+
+  const extracted = await extractFootageSEI(clip.videos, footage);
+  if (extracted && extracted.length > 0) writeCachedSei(key, extracted);
+  return extracted;
 }
 
 export function revokeFootage(footage?: CamFootage) {

@@ -136,7 +136,7 @@ export function Player({
           onTimeUpdate={handleTimeUpdate}
           onSeeked={handleTimeUpdate}
           onEnded={() => updateState({ ended: true })}
-          className="max-h-full max-w-full object-contain"
+          className="h-full w-full object-contain"
         />
       ) : (
         <div className="h-full w-full bg-black" />

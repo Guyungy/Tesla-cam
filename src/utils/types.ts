@@ -11,6 +11,7 @@ export type FileLike = {
   size: number;
   type: string;
   webkitRelativePath?: string;
+  lastModified?: number;
   /** Byte-range read (the SEI parser / duration probe use these only). */
   slice: (
     start?: number,
@@ -23,8 +24,11 @@ export type FileLike = {
 };
 
 export type CamClip = {
-  /** Directory identity within a single library import. */
-  id: string;
+  /** Source-directory identity; never use the display name as an identifier. */
+  id?: string;
+  /** Explicitly recognized files owned by this clip, including sidecars. */
+  sourceFiles?: FileLike[];
+  eventFile?: FileLike;
   name: string;
   type?: ClipType;
   saveType?: 'aeb' | 'manual';
@@ -65,6 +69,12 @@ export type ViewType =
   | 'left_pillar'
   | 'right_pillar';
 
+/**
+ * Video codec of a clip's camera streams, read from the MP4 sample description.
+ * `unknown` means the container could not be read, not that it is exotic.
+ */
+export type VideoCodec = 'h264' | 'h265' | 'unknown';
+
 export type CamFootage = {
   /** Aborted when the viewer releases this load, including its background scans. */
   signal?: AbortSignal;
@@ -73,6 +83,11 @@ export type CamFootage = {
   urls: string[];
   /** Pre-parsed SEI metadata for the entire footage, indexed by seconds offset */
   seiData?: SEIDataPoint[];
+  /**
+   * Probed video codec. Only filled in when SEI extraction came up empty, so the
+   * UI can say "this clip is H.265" instead of silently showing a blank dashboard.
+   */
+  codec?: VideoCodec;
 };
 
 export type CamSegment = {

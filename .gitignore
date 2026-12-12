@@ -11,6 +11,8 @@ node_modules
 dist
 dist-ssr
 *.local
+__pycache__/
+*.py[cod]
 
 # Editor directories and files
 .vscode/*
@@ -35,6 +37,7 @@ venv/
 
 # Local agent workspace / debug artifacts
 .claude/
+.workbuddy/
 
 # Test artifacts
 test-results/

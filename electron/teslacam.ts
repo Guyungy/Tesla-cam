@@ -3,6 +3,8 @@ import { readdir, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 
+import type { SourceSnapshot } from './safeTrash.js';
+
 const CLIP_DIRS = ['RecentClips', 'SavedClips', 'SentryClips'];
 
 async function isDirectory(dir: string) {
@@ -31,6 +33,12 @@ export async function detectTeslacams(): Promise<string[]> {
       'ABCDEFGHIJKLMNOPQRSTUVWXYZ',
       (letter) => letter + ':\\',
     );
+  } else if (process.platform === 'linux') {
+    const user = process.env.USER;
+    const bases = ['/media', '/run/media'];
+    if (user && path.basename(user) === user)
+      bases.push('/media/' + user, '/run/media/' + user);
+    volumes = bases.map((base) => path.join(base, 'TESLADRIVE'));
   } else {
     const names = await readdir('/Volumes').catch(() => []);
     volumes = names.map((name) => path.join('/Volumes', name));
@@ -51,6 +59,7 @@ type DriveEntry = {
   relPath: string;
   absPath: string;
   mime: string;
+  snapshot?: SourceSnapshot;
 };
 
 export async function listTeslacamFiles(root: string): Promise<DriveEntry[]> {
@@ -87,7 +96,9 @@ export async function listTeslacamFiles(root: string): Promise<DriveEntry[]> {
     await Promise.all(
       files.slice(i, i + 8).map(async (file) => {
         try {
-          file.size = (await stat(file.absPath)).size;
+          const { size, mtimeMs, ino, dev } = await stat(file.absPath);
+          file.size = size;
+          file.snapshot = { path: file.absPath, size, mtimeMs, ino, dev };
         } catch {
           file.size = -1;
         }

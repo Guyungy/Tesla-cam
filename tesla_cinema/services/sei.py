@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import math
+import mmap
 import struct
 from pathlib import Path
 
@@ -12,26 +12,52 @@ class RawSEIMessage(dict):
 
 
 def extract_sei_from_file(path: Path) -> list[RawSEIMessage]:
-    data = path.read_bytes()
-    mdat = _find_mdat_box(data)
+    """Scan H.264 SEI user-data NALs from an MP4.
+
+    Uses memory-mapping so we never copy a 40–80 MB file into a Python bytes
+    object (the previous full ``read_bytes`` froze the UI for seconds).
+    """
+    try:
+        file_size = path.stat().st_size
+    except OSError:
+        return []
+    if file_size < 16:
+        return []
+
+    try:
+        with path.open("rb") as fp:
+            with mmap.mmap(fp.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                return _extract_sei_from_buffer(data, file_size)
+    except Exception:
+        # Fallback for odd filesystems / empty edge cases.
+        try:
+            raw = path.read_bytes()
+            return _extract_sei_from_buffer(raw, len(raw))
+        except Exception:
+            return []
+
+
+def _extract_sei_from_buffer(data, total: int) -> list[RawSEIMessage]:
+    mdat = _find_mdat_box(data, total)
     if not mdat:
         return []
 
     offset, size = mdat
     cursor = offset
-    end = offset + size
+    end = min(offset + size, total)
     messages: list[RawSEIMessage] = []
 
-    while cursor + 4 <= end and cursor + 4 <= len(data):
+    while cursor + 4 <= end:
         nal_size = int.from_bytes(data[cursor : cursor + 4], "big", signed=False)
         cursor += 4
-        if nal_size < 2 or cursor + nal_size > len(data):
+        if nal_size < 2 or cursor + nal_size > end:
             cursor += max(nal_size, 0)
             continue
-        nal = data[cursor : cursor + nal_size]
-        nal_type = nal[0] & 0x1F
-        payload_type = nal[1] if len(nal) > 1 else -1
+        nal_type = data[cursor] & 0x1F
+        payload_type = data[cursor + 1] if nal_size > 1 else -1
         if nal_type == 6 and payload_type == 5:
+            # Copy only the small SEI NAL, not the whole mdat.
+            nal = bytes(data[cursor : cursor + nal_size])
             decoded = _decode_sei(nal)
             if decoded:
                 messages.append(decoded)
@@ -45,7 +71,16 @@ def convert_to_data_points(
     segment_duration_seconds: float = 0.0,
     fps: float = 36.0,
 ) -> list[SEIDataPoint]:
-    """Map SEI samples onto the timeline without stretching into parked tails."""
+    """Map SEI samples onto the timeline without stretching into parked tails.
+
+    The unit conventions below come from real-footage measurements and must stay
+    in sync with the Electron implementation (``src/utils/parseSEI.ts``), which is
+    the product's source of truth:
+
+    - ``vehicleSpeedMps``: m/s; values above 90 are already km/h (see ``_to_speed_kph``)
+    - ``acceleratorPedalPosition``: already a 0-100 percent, do NOT scale by 100
+    - ``steeringWheelAngle``: already degrees, do NOT apply rad -> deg
+    """
     if not messages:
         return []
 
@@ -104,9 +139,11 @@ def convert_to_data_points(
                 offset_seconds=off,
                 speed_kph=speed,
                 gear=gear,
-                steering_angle_deg=float(msg.get("steeringWheelAngle", 0.0)) * (180.0 / math.pi),
+                steering_angle_deg=float(msg.get("steeringWheelAngle", 0.0)),
                 brake_pct=100.0 if bool(msg.get("brakeApplied", False)) else 0.0,
-                throttle_pct=min(100.0, max(0.0, float(msg.get("acceleratorPedalPosition", 0.0)) * 100.0)),
+                throttle_pct=min(
+                    100.0, max(0.0, float(msg.get("acceleratorPedalPosition", 0.0)))
+                ),
                 ap_status=ap_map.get(int(msg.get("autopilotState", -1)), "UNKNOWN"),
                 latitude=float(msg.get("latitudeDeg", 0.0)),
                 longitude=float(msg.get("longitudeDeg", 0.0)),
@@ -123,19 +160,18 @@ def _to_speed_kph(raw: float) -> float:
     return min(raw * 3.6, 300.0)
 
 
-def _find_mdat_box(data: bytes) -> tuple[int, int] | None:
+def _find_mdat_box(data, total: int) -> tuple[int, int] | None:
     pos = 0
-    total = len(data)
     while pos + 8 <= total:
         size = int.from_bytes(data[pos : pos + 4], "big", signed=False)
-        box_type = data[pos + 4 : pos + 8].decode("ascii", errors="ignore")
+        box_type = bytes(data[pos + 4 : pos + 8])
         header_size = 8
         if size == 1 and pos + 16 <= total:
             size = int.from_bytes(data[pos + 8 : pos + 16], "big", signed=False)
             header_size = 16
         elif size == 0:
             size = total - pos
-        if box_type == "mdat":
+        if box_type == b"mdat":
             return pos + header_size, size - header_size
         if size <= 0:
             break
@@ -198,7 +234,9 @@ def _decode_protobuf(data: bytes) -> RawSEIMessage:
             message[key] = bool(decoded) if field_number in {7, 8, 9} else decoded
         elif field_number in {4, 5, 6} and wire_type == 5 and pos + 4 <= length:
             decoded = struct.unpack_from("<f", data, pos)[0]
-            key = {4: "vehicleSpeedMps", 5: "acceleratorPedalPosition", 6: "steeringWheelAngle"}[field_number]
+            key = {4: "vehicleSpeedMps", 5: "acceleratorPedalPosition", 6: "steeringWheelAngle"}[
+                field_number
+            ]
             message[key] = decoded
             pos += 4
         elif field_number in {11, 12, 13, 14, 15, 16} and wire_type == 1 and pos + 8 <= length:

@@ -18,17 +18,37 @@ export const locales = {
 
     // Viewer - Header
     'viewer.noLocation': '无位置信息',
+    'viewer.codecUnsupported':
+      '该片段为 H.265 / HEVC 编码，暂不支持解析行车遥测 —— 视频可正常播放，但仪表与 GPS 轨迹为空。特斯拉官方工具目前同样只支持 H.264。',
 
     // Viewer - Controls
     'viewer.snapshot': '截图',
     'viewer.exportCsv': '导出 CSV',
     'viewer.exportClip': '导出片段',
+    'viewer.quickExportEvent': '快速导出事件 ±10秒',
+    'viewer.quickExportEventHint': '导出事件发生前10秒至后10秒',
     'viewer.deleteClip': '删除片段',
     'viewer.deleting': '删除中...',
     'viewer.exporting': '导出中...',
     'viewer.jumpToEvent': '跳转到事件',
     'viewer.clearInOut': '清除',
     'viewer.hardBraking': '急刹车',
+
+    // Trip summary
+    'trip.title': '行程统计',
+    'trip.hide': '收起',
+    'trip.none': '未启用',
+    'trip.distance': '里程',
+    'trip.moving': '行驶时长',
+    'trip.avgSpeed': '平均车速',
+    'trip.maxSpeed': '最高车速',
+    'trip.hardBraking': '急刹车',
+    'trip.harshSteering': '急打方向',
+    'trip.maxSteering': '最大转向',
+    'trip.gearChanges': '挡位切换',
+    'trip.apUsage': '辅助驾驶',
+    'trip.score': '驾驶评分',
+    'trip.scoreInsufficient': '数据不足',
 
     // Viewer - Keyboard hints
     'viewer.hint.playPause': 'Space: 播放/暂停',
@@ -56,6 +76,14 @@ export const locales = {
     'export.frames': '已捕获 {count} 帧',
     'export.eta': '预计剩余 {time}',
     'export.encoding': '正在编码...',
+    'export.range': '导出范围',
+    'export.duration': '时长',
+    'export.view': '画面布局',
+    'export.resolution': '最高宽度',
+    'export.in': '起点',
+    'export.out': '终点',
+    'export.setIn': '将当前播放位置设为起点 (I)',
+    'export.setOut': '将当前播放位置设为终点 (O)',
 
     // Toast messages
     'toast.videoSaved': '视频已保存',
@@ -75,12 +103,55 @@ export const locales = {
     'toast.clipDeletedPermanent': '片段已永久删除（该磁盘无回收站）',
     'toast.clipDeletedPartial': '已删除 {count} 个文件，{failed} 个失败',
     'toast.deleteFailed': '删除失败: {error}',
+    'toast.deleteNoChanges': '没有文件被删除',
+    'toast.loadFailed': '片段加载失败',
 
     // Home
     'home.loading': '加载中',
     'home.loadingProgress': '正在加载素材 ({current}/{total})',
     'home.selectClip': '选择一个片段开始',
     'home.noRecognizedVideos': '未识别到 Tesla 格式的视频文件',
+
+    // Left-wheel visual scan
+    'wheelScan.open': '轮毂事件排查',
+    'wheelScan.scanningBadge': '扫描 {percent}% · {count} 个候选',
+    'wheelScan.title': '左侧轮毂事件排查',
+    'wheelScan.description':
+      '离线扫描左侧摄像头，找出靠近车辆的持续运动候选，按风险排序供人工复核。',
+    'wheelScan.leftFront': '左前轮',
+    'wheelScan.leftRear': '左后轮',
+    'wheelScan.damageLocation': '受损位置',
+    'wheelScan.views': '分析视角',
+    'wheelScan.viewsHint': '视角越多扫描越慢；左侧摄像头通常最相关。',
+    'wheelScan.camera.left': '左侧',
+    'wheelScan.camera.leftPillar': '左 B 柱',
+    'wheelScan.camera.front': '前方',
+    'wheelScan.camera.back': '后方',
+    'wheelScan.camera.right': '右侧',
+    'wheelScan.camera.rightPillar': '右 B 柱',
+    'wheelScan.start': '开始扫描',
+    'wheelScan.cancel': '取消',
+    'wheelScan.preparing': '正在准备视频…',
+    'wheelScan.candidateUnit': '个候选',
+    'wheelScan.reviewWhileScanning':
+      '扫描仍在后台继续；现在就可以点击已发现的候选进行复核。',
+    'wheelScan.empty': '选择轮毂后开始扫描，结果会显示在这里。',
+    'wheelScan.cached': '已读取此前对相同文件的扫描结果。',
+    'wheelScan.failed': '扫描失败',
+    'wheelScan.leftCamera': '左侧摄像头',
+    'wheelScan.leftPillar': '左 B 柱摄像头',
+    'wheelScan.review': '复核',
+    'wheelScan.movement.approaching': '正在靠近',
+    'wheelScan.movement.stable': '近区停留',
+    'wheelScan.movement.leaving': '正在远离',
+    'wheelScan.estimatedDistance': '视觉距离',
+    'wheelScan.highestRisk': '最高风险',
+    'wheelScan.proximity.far': '远',
+    'wheelScan.proximity.medium': '中等',
+    'wheelScan.proximity.near': '近',
+    'wheelScan.proximity.veryNear': '极近',
+    'wheelScan.disclaimer':
+      '候选来自画面运动分析，只用于缩小排查范围，不代表已经确认发生接触或确定责任。',
 
     // Start page
     'start.title': '特斯拉行车记录仪查看器',
@@ -114,6 +185,13 @@ export const locales = {
     'settings.exportHwAccel': '硬件加速编码（更快）',
     'settings.exportVideoWidth': '视频导出分辨率',
     'settings.exportVideoWidthHint': '截图始终最高画质',
+
+    // Settings — maintenance
+    'settings.maintenance': '维护',
+    'settings.clearSeiCache': '清除遥测缓存',
+    'settings.seiCacheCleared': '遥测缓存已清除',
+    'settings.clearSeiCacheHint':
+      '释放行车遥测缓存占用的磁盘空间，下次打开片段时会重新解析',
 
     // Camera labels (export overlay)
     'cam.front': '前方',
@@ -149,17 +227,38 @@ export const locales = {
 
     // Viewer - Header
     'viewer.noLocation': 'No location info',
+    'viewer.codecUnsupported':
+      "This clip is H.265 / HEVC, so telemetry cannot be decoded yet — the video plays normally, but the dashboard and GPS track stay empty. Tesla's own dashcam tool is H.264-only too.",
 
     // Viewer - Controls
     'viewer.snapshot': 'Snapshot',
     'viewer.exportCsv': 'Export CSV',
     'viewer.exportClip': 'Export Clip',
+    'viewer.quickExportEvent': 'Quick export event ±10s',
+    'viewer.quickExportEventHint':
+      'Export 10 seconds before and after the event',
     'viewer.deleteClip': 'Delete Clip',
     'viewer.deleting': 'Deleting...',
     'viewer.exporting': 'Exporting...',
     'viewer.jumpToEvent': 'Jump to Event',
     'viewer.clearInOut': 'Clear',
     'viewer.hardBraking': 'Hard braking',
+
+    // Trip summary
+    'trip.title': 'Trip Summary',
+    'trip.hide': 'Collapse',
+    'trip.none': 'Not engaged',
+    'trip.distance': 'Distance',
+    'trip.moving': 'Driving time',
+    'trip.avgSpeed': 'Avg speed',
+    'trip.maxSpeed': 'Max speed',
+    'trip.hardBraking': 'Hard braking',
+    'trip.harshSteering': 'Harsh steering',
+    'trip.maxSteering': 'Max steering',
+    'trip.gearChanges': 'Gear changes',
+    'trip.apUsage': 'Autopilot',
+    'trip.score': 'Drive score',
+    'trip.scoreInsufficient': 'Not enough data',
 
     // Viewer - Keyboard hints
     'viewer.hint.playPause': 'Space: Play/Pause',
@@ -187,6 +286,14 @@ export const locales = {
     'export.frames': '{count} frames captured',
     'export.eta': 'ETA: {time}',
     'export.encoding': 'Encoding...',
+    'export.range': 'Export range',
+    'export.duration': 'Duration',
+    'export.view': 'View',
+    'export.resolution': 'Max width',
+    'export.in': 'IN',
+    'export.out': 'OUT',
+    'export.setIn': 'Set the current playhead as IN (I)',
+    'export.setOut': 'Set the current playhead as OUT (O)',
 
     // Toast messages
     'toast.videoSaved': 'Video saved',
@@ -207,12 +314,57 @@ export const locales = {
       'Clip deleted permanently (drive has no Recycle Bin)',
     'toast.clipDeletedPartial': 'Deleted {count} file(s), {failed} failed',
     'toast.deleteFailed': 'Delete failed: {error}',
+    'toast.deleteNoChanges': 'No files were deleted',
+    'toast.loadFailed': 'Failed to load clip',
 
     // Home
     'home.loading': 'Loading Footage',
     'home.loadingProgress': 'Loading footage ({current}/{total})',
     'home.selectClip': 'Select a Clip to Begin',
     'home.noRecognizedVideos': 'No TeslaCam video files recognized',
+
+    // Left-wheel visual scan
+    'wheelScan.open': 'Wheel incident scan',
+    'wheelScan.scanningBadge': 'Scanning {percent}% · {count} candidates',
+    'wheelScan.title': 'Left-wheel incident scan',
+    'wheelScan.description':
+      'Scan left camera footage offline for sustained nearby motion and rank moments for manual review.',
+    'wheelScan.leftFront': 'Left front',
+    'wheelScan.leftRear': 'Left rear',
+    'wheelScan.damageLocation': 'Damage',
+    'wheelScan.views': 'Views',
+    'wheelScan.viewsHint':
+      'More views take longer; the left repeater is usually most relevant.',
+    'wheelScan.camera.left': 'Left',
+    'wheelScan.camera.leftPillar': 'L-Pillar',
+    'wheelScan.camera.front': 'Front',
+    'wheelScan.camera.back': 'Rear',
+    'wheelScan.camera.right': 'Right',
+    'wheelScan.camera.rightPillar': 'R-Pillar',
+    'wheelScan.start': 'Start scan',
+    'wheelScan.cancel': 'Cancel',
+    'wheelScan.preparing': 'Preparing videos…',
+    'wheelScan.candidateUnit': 'candidates',
+    'wheelScan.reviewWhileScanning':
+      'Scanning continues in the background; you can review candidates now.',
+    'wheelScan.empty':
+      'Choose a wheel and start scanning. Results appear here.',
+    'wheelScan.cached': 'Loaded the previous scan for these unchanged files.',
+    'wheelScan.failed': 'Scan failed',
+    'wheelScan.leftCamera': 'Left camera',
+    'wheelScan.leftPillar': 'Left pillar camera',
+    'wheelScan.review': 'Review',
+    'wheelScan.movement.approaching': 'Approaching',
+    'wheelScan.movement.stable': 'Dwelling nearby',
+    'wheelScan.movement.leaving': 'Moving away',
+    'wheelScan.estimatedDistance': 'Visual distance',
+    'wheelScan.highestRisk': 'Highest risk',
+    'wheelScan.proximity.far': 'Far',
+    'wheelScan.proximity.medium': 'Medium',
+    'wheelScan.proximity.near': 'Near',
+    'wheelScan.proximity.veryNear': 'Very near',
+    'wheelScan.disclaimer':
+      'Candidates come from motion analysis and only narrow the review range; they do not prove contact or responsibility.',
 
     // Start page
     'start.title': 'Tesla Dashcam Viewer',
@@ -247,6 +399,13 @@ export const locales = {
     'settings.exportHwAccel': 'Hardware-accelerated encoding (faster)',
     'settings.exportVideoWidth': 'Video export resolution',
     'settings.exportVideoWidthHint': 'Screenshots stay full quality',
+
+    // Settings — maintenance
+    'settings.maintenance': 'Maintenance',
+    'settings.clearSeiCache': 'Clear telemetry cache',
+    'settings.seiCacheCleared': 'Telemetry cache cleared',
+    'settings.clearSeiCacheHint':
+      'Free the disk space used by cached driving telemetry; clips are re-parsed next time they open',
 
     // Camera labels (export overlay)
     'cam.front': 'Front',

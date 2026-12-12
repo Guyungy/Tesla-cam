@@ -3,7 +3,8 @@ import { useCallback, useEffect, useMemo } from 'react';
 import type { CamClip, CamFootage, SEIDataPoint } from '../../utils';
 import {
   detectHardBraking,
-  extractFootageSEI,
+  loadFootageSEI,
+  probeCodecFromFiles,
   shareInflight,
 } from '../../utils';
 
@@ -25,8 +26,9 @@ type Params = {
 
 /**
  * SEI telemetry for a clip: lazy background extraction, the current sample
- * at the playhead (with staleness handling), and pre-sampled drive-text
- * windows for the compose export overlay.
+ * at the playhead (with staleness handling), pre-sampled drive-text
+ * windows for the compose export overlay, and — when extraction comes up
+ * empty — a probe of the container codec so the UI can explain why.
  */
 export function useSeiTelemetry({
   clip,
@@ -36,7 +38,7 @@ export function useSeiTelemetry({
 }: Params) {
   // ── Lazy SEI metadata extraction (runs once per clip, off-thread) ──
   useEffect(() => {
-    if (footage.seiData) return; // Already loaded
+    if (footage.seiData || footage.codec) return; // Already loaded
 
     // Share the in-flight extraction by clip rather than latching a boolean.
     // StrictMode runs effects twice in development: the first pass' cleanup
@@ -50,23 +52,31 @@ export function useSeiTelemetry({
         clip.videos.length,
         'video files...',
       );
-      return extractFootageSEI(clip.videos, footage);
+      return loadFootageSEI(clip, footage);
     });
 
     // Still drop the result on a real unmount — delivering it would push a
     // previous clip's footage back into a viewer that has moved on.
     let cancelled = false;
     task
-      .then((seiData) => {
+      .then(async (seiData) => {
         if (cancelled || footage.signal?.aborted) return;
         if (seiData?.length) {
           console.log('[SEI] Found', seiData.length, 'data points');
           onFootageUpdate?.({ ...footage, seiData });
-        } else {
-          console.log(
-            '[SEI] No telemetry in this clip (parked or pre-2025.44)',
-          );
+          return;
         }
+        // Nothing decoded. Before reporting "this clip has no telemetry", rule
+        // out the one other cause we can actually detect: an H.265/HEVC clip.
+        // The reader mirrors Tesla's own parser, which is H.264-only, so HEVC
+        // footage yields zero samples instead of an error — indistinguishable
+        // from "the car recorded nothing" unless we look at the container.
+        const codec = await probeCodecFromFiles(clip.videos);
+        if (cancelled) return;
+        console.log(
+          `[SEI] No telemetry in this clip (codec=${codec}; parked, pre-2025.44, or unsupported codec)`,
+        );
+        onFootageUpdate?.({ ...footage, codec });
       })
       .catch((e) => {
         if (cancelled) return;
@@ -76,7 +86,7 @@ export function useSeiTelemetry({
     return () => {
       cancelled = true;
     };
-  }, [clip.videos, footage, onFootageUpdate]);
+  }, [clip, footage, onFootageUpdate]);
 
   // ── Series (real data only — never invent speed/gear) ──
   const seiSeries = useMemo<SEIDataPoint[]>(
@@ -120,6 +130,11 @@ export function useSeiTelemetry({
   );
   const currentSEI = sampleAt(clipPlayedSeconds);
 
+  // ── Unreadable-codec notice ──
+  // Only meaningful when the container was probed (i.e. telemetry came up empty)
+  // and the codec is one the SEI reader cannot walk.
+  const unsupportedCodec = !hasRealMetadata && footage.codec === 'h265';
+
   // Hard-braking incident marks for the timeline (derived once per series)
   const incidentMarks = useMemo(
     () => detectHardBraking(seiSeries),
@@ -131,6 +146,7 @@ export function useSeiTelemetry({
     hasRealMetadata,
     currentSEI,
     sampleAt,
+    unsupportedCodec,
     incidentMarks,
   };
 }

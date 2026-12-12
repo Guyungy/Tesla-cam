@@ -3,7 +3,7 @@ import dayjs from 'dayjs';
 import { memo } from 'react';
 
 import { useI18n } from '../i18n';
-import { type CamClip, parseTime } from '../utils';
+import { type CamClip, footageCacheKey, parseTime } from '../utils';
 import { ClipType } from './ClipType';
 import { Thumb } from './Thumb';
 
@@ -40,7 +40,7 @@ export const Clip = memo(function Clip({ item, active, onClick }: Props) {
           videoFile={
             item.videos.find((v) => v.name.includes('-front')) ?? item.videos[0]
           }
-          cacheKey={item.id}
+          cacheKey={footageCacheKey(item)}
         />
       </div>
 

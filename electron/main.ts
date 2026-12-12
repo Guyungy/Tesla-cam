@@ -3,6 +3,7 @@ import {
   type ChildProcessWithoutNullStreams,
   spawn,
 } from 'child_process';
+import { createHash } from 'crypto';
 import {
   app,
   BrowserWindow,
@@ -16,14 +17,27 @@ import fs from 'fs';
 import fsPromises from 'fs/promises';
 import { createRequire } from 'module';
 import path from 'path';
-import { fileURLToPath } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
 
 import { DASHBOARD_FPS, prepareComposeExport } from './composeExport.js';
 import type {
   ComposeExportRequest,
   ComposeExportResult,
 } from './composeTypes.js';
+import {
+  pathKey,
+  recycleManifest,
+  snapshotSource,
+  type SourceSnapshot,
+  validateTrashManifest,
+} from './safeTrash.js';
 import { detectTeslacams, TeslaLibrary } from './teslacam.js';
+import {
+  cancelVisionScan,
+  getVisionThumbnail,
+  runVisionScan,
+} from './visionScan.js';
+import type { VisionScanRequest, VisionScanResult } from './visionTypes.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -92,29 +106,39 @@ function validateComposeRequest(req: ComposeExportRequest): string | null {
   return null;
 }
 
-/**
- * Whether the Recycle Bin actually works at a given location.
- *
- * Removable / exFAT volumes — i.e. every real TeslaCam USB drive — have no
- * Recycle Bin, and `shell.trashItem` fails for every single file there. The
- * only way to know is to try it, so probe once with a throwaway file in the
- * same directory and let the confirmation dialog say what will really happen.
- */
-async function recycleBinWorksFor(samplePath: string): Promise<boolean> {
-  const probe = path.join(
-    path.dirname(samplePath),
-    `.teslacam-trash-probe-${process.pid}-${Date.now()}`,
-  );
-  try {
-    await fsPromises.writeFile(probe, '');
-  } catch {
-    return false; // not writable — trashing cannot work either
+// Exact selected-file capabilities, scoped to the trusted main frame/window.
+const authorizedSources = new Map<number, Map<string, SourceSnapshot>>();
+const deletingWindows = new Set<number>();
+function sourceRegistry(sender: Electron.WebContents) {
+  let registry = authorizedSources.get(sender.id);
+  if (!registry) {
+    registry = new Map();
+    const id = sender.id;
+    authorizedSources.set(id, registry);
+    sender.once('destroyed', () => {
+      authorizedSources.delete(id);
+      deletingWindows.delete(id);
+    });
   }
+  return registry;
+}
+function trustedSourceEvent(
+  event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent,
+): boolean {
+  if (event.senderFrame !== event.sender.mainFrame) return false;
+  const expected =
+    !app.isPackaged && process.env['ELECTRON_RENDERER_URL']
+      ? process.env['ELECTRON_RENDERER_URL']
+      : pathToFileURL(path.join(__dirname, '../dist/index.html')).href;
   try {
-    await shell.trashItem(probe);
-    return true;
+    const actual = new URL(event.senderFrame.url);
+    const target = new URL(expected as string);
+    return (
+      actual.protocol === target.protocol &&
+      actual.host === target.host &&
+      actual.pathname === target.pathname
+    );
   } catch {
-    await fsPromises.rm(probe, { force: true }).catch(() => {});
     return false;
   }
 }
@@ -253,6 +277,12 @@ function getFFmpegPath(): string {
   return ffmpegStatic;
 }
 
+function getVisionModelPath(): string {
+  return app.isPackaged
+    ? path.join(process.resourcesPath, 'models', 'yolox_tiny.onnx')
+    : path.join(__dirname, '../build/models/yolox_tiny.onnx');
+}
+
 // ── Hardware H.264 encoder detection (probed once, cached) ──
 // A listed encoder is not necessarily usable (driver/GPU dependent), so each
 // candidate is verified with a tiny real encode.
@@ -356,6 +386,70 @@ function detectHwEncoder(): Promise<string | null> {
   return hwEncoderPromise;
 }
 
+// ── SEI telemetry cache ──
+// Extraction results persisted per clip fingerprint so a restart does not
+// re-walk every NAL unit the user already paid for. One JSON file per clip,
+// keyed by a hash of the renderer's fingerprint (the key embeds file names,
+// sizes and mtimes, so it must not be used as a path component directly).
+const SEI_CACHE_MAX_BYTES = 256 * 1024 * 1024;
+const SEI_CACHE_MAX_ENTRIES = 2000;
+/** A single clip's telemetry is a few MB at most; anything larger is bogus. */
+const SEI_CACHE_MAX_ENTRY_BYTES = 16 * 1024 * 1024;
+/** Bound on the fingerprint string accepted over IPC (a clip has ~6 files). */
+const SEI_CACHE_MAX_KEY_CHARS = 64 * 1024;
+
+function seiCacheDir(): string {
+  return path.join(app.getPath('userData'), 'sei-cache');
+}
+
+function seiCacheFile(key: string): string {
+  const digest = createHash('sha1').update(key).digest('hex');
+  return path.join(seiCacheDir(), `${digest}.json`);
+}
+
+/**
+ * Drop the oldest cache files until the directory fits its budget. Called
+ * after each write, which is rare (once per clip extraction), so the O(n)
+ * stat pass is not on any hot path.
+ */
+async function pruneSeiCache(): Promise<void> {
+  try {
+    const dir = seiCacheDir();
+    const names = (await fsPromises.readdir(dir)).filter((n) =>
+      n.endsWith('.json'),
+    );
+    if (names.length <= 1) return;
+
+    const entries: { file: string; mtimeMs: number; size: number }[] = [];
+    for (const name of names) {
+      const file = path.join(dir, name);
+      try {
+        const stat = await fsPromises.stat(file);
+        entries.push({ file, mtimeMs: stat.mtimeMs, size: stat.size });
+      } catch {
+        /* vanished between readdir and stat */
+      }
+    }
+
+    // Newest first: keep from the front, delete the tail.
+    entries.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    let total = 0;
+    const doomed: string[] = [];
+    entries.forEach((entry, index) => {
+      total += entry.size;
+      if (total > SEI_CACHE_MAX_BYTES || index >= SEI_CACHE_MAX_ENTRIES) {
+        doomed.push(entry.file);
+      }
+    });
+
+    for (const file of doomed) {
+      await fsPromises.rm(file, { force: true }).catch(() => {});
+    }
+  } catch {
+    /* cache maintenance is best-effort */
+  }
+}
+
 // Track active export sessions
 const exportSessions = new Map<string, ExportSession>();
 const composeSessions = new Map<string, ComposeSession>();
@@ -418,7 +512,18 @@ app.on('ready', () => {
     await initialScan;
     return roots.map((root) => ({ root, label: path.basename(root) || root }));
   });
-  ipcMain.handle('teslacam:list', (_event, root: string) => library.list(root));
+  ipcMain.handle('teslacam:list', async (event, root: string) => {
+    if (!trustedSourceEvent(event)) return [];
+    const entries = await library.list(root);
+    if (event.sender.isDestroyed() || !trustedSourceEvent(event)) return [];
+    // Keep the exact drive file versions read during discovery. The recycle
+    // handler validates them again before and after the confirmation dialog.
+    const registry = sourceRegistry(event.sender);
+    return entries.map(({ snapshot, ...entry }) => {
+      if (snapshot) registry.set(pathKey(entry.absPath), snapshot);
+      return { ...entry, lastModified: snapshot?.mtimeMs };
+    });
+  });
   createWindow();
 
   // ── Window Controls ──
@@ -481,91 +586,200 @@ app.on('ready', () => {
     shell.showItemInFolder(filePath);
   });
 
-  ipcMain.handle(
-    'trash-files',
-    async (
-      event,
-      { paths, clipName }: { paths: string[]; clipName: string },
-    ) => {
-      const win = BrowserWindow.fromWebContents(event.sender);
-      if (!win) return { ok: false, error: 'No window' };
+  ipcMain.on('authorize-source-file', (event, payload) => {
+    if (!trustedSourceEvent(event)) return;
+    try {
+      const snapshot = snapshotSource(payload?.path);
+      // File's size/mtime came from webUtils in isolated preload, not a raw path API.
+      if (
+        snapshot.size !== payload.size ||
+        Math.abs(snapshot.mtimeMs - payload.lastModified) >= 1
+      )
+        return;
+      const registry = sourceRegistry(event.sender);
+      registry.set(pathKey(snapshot.path), snapshot);
+    } catch {
+      /* Invalid or stale files stay read-only. */
+    }
+  });
 
-      const uniquePaths = Array.from(new Set(paths.filter(Boolean)));
-      if (uniquePaths.length === 0) {
-        return { ok: false, error: 'No files to delete' };
-      }
-
-      const recycleBin = await recycleBinWorksFor(uniquePaths[0]);
-      const count = uniquePaths.length;
-
-      // One dialog that states the real outcome. Asking "move to Recycle Bin?"
-      // and only then revealing that permanent deletion is the sole option
-      // turns the unrecoverable path into a default on removable drives.
+  ipcMain.handle('trash-files', async (event, payload) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    const id = event.sender.id;
+    if (!win || !trustedSourceEvent(event))
+      return { ok: false, error: 'Untrusted source' };
+    if (deletingWindows.has(id) || exportSessions.size || composeSessions.size)
+      return { ok: false, error: 'Another operation is active' };
+    deletingWindows.add(id);
+    const zh = payload?.locale === 'zh-CN';
+    try {
+      if (
+        typeof payload?.clipName !== 'string' ||
+        payload.clipName.length > 256
+      )
+        throw new Error('Invalid clip name');
+      const registry =
+        authorizedSources.get(id) ?? new Map<string, SourceSnapshot>();
+      const files = validateTrashManifest(payload.paths, registry);
       const { response } = await dialog.showMessageBox(win, {
         type: 'warning',
-        buttons: [
-          recycleBin ? 'Move to Recycle Bin' : 'Delete Permanently',
-          'Cancel',
-        ],
         defaultId: 1,
         cancelId: 1,
         noLink: true,
-        title: 'Delete clip?',
-        message: recycleBin
-          ? `Move "${clipName}" to the Recycle Bin?`
-          : `Permanently delete "${clipName}"?`,
-        detail: recycleBin
-          ? `${count} file(s) will be moved to the Recycle Bin, and can be restored from there.`
-          : `This drive has no Recycle Bin, so all ${count} file(s) will be erased immediately.\n\n` +
-            'This cannot be undone.',
+        buttons: zh
+          ? ['移到回收站', '取消']
+          : ['Move to Recycle Bin', 'Cancel'],
+        title: zh ? '确认移到回收站' : 'Recycle clip?',
+        message: zh
+          ? `将「${payload.clipName}」的 ${files.length} 个文件移到回收站？`
+          : `Recycle ${files.length} files in "${payload.clipName}"?`,
+        detail:
+          (zh
+            ? '仅处理以下文件。如果磁盘不支持回收站，将停止操作，绝不改为永久删除。\n\n'
+            : 'Only the files below will be processed. Stop on failure; never permanently delete when recycling is unavailable.\n\n') +
+          files.map((f) => f.path).join('\n'),
       });
-
-      if (response !== 0) {
+      if (response !== 0 || event.sender.isDestroyed())
         return { ok: false, canceled: true };
-      }
-
-      let removed = 0;
-      const errors: string[] = [];
-      for (const filePath of uniquePaths) {
-        try {
-          // Only ever delete regular files. A path that is missing or resolves
-          // to a directory is skipped — without this, fs.rm could recursively
-          // erase an entire directory tree if a bad path ever reached here.
-          const stat = await fsPromises.stat(filePath);
-          if (!stat.isFile()) {
-            errors.push(`${path.basename(filePath)}: not a file`);
-            continue;
-          }
-          if (recycleBin) {
-            await shell.trashItem(filePath);
-          } else {
-            await fsPromises.rm(filePath, { force: true });
-          }
-          removed++;
-        } catch (error) {
-          errors.push(`${path.basename(filePath)}: ${errMsg(error)}`);
-          console.warn(`[Delete] Failed for ${filePath}:`, error);
-        }
-      }
-
-      if (removed === 0) {
-        return {
-          ok: false,
-          error: errors.at(0) || 'No files were deleted',
-          failedCount: errors.length,
-        };
-      }
-
-      // A partial delete still updates the sidebar, but must not be reported
-      // as clean — leftover files would otherwise disappear silently.
+      const result = await recycleManifest(files, (p) => shell.trashItem(p));
+      for (const p of result.removedPaths) registry.delete(pathKey(p));
+      if (result.failedCount)
+        result.error = zh
+          ? '部分或全部文件无法移到回收站（可能为磁盘不支持、文件已变化或被占用）。剩余文件已保留，未执行永久删除。'
+          : 'Recycling failed or the source changed. Remaining files are preserved; no permanent deletion was attempted.';
+      return result;
+    } catch (e) {
       return {
-        ok: true,
-        trashedCount: removed,
-        failedCount: errors.length,
-        permanent: !recycleBin,
-        error: errors.at(0),
+        ok: false,
+        error: zh
+          ? `未删除任何文件，请重新导入后再试：${errMsg(e)}`
+          : errMsg(e),
       };
+    } finally {
+      deletingWindows.delete(id);
+    }
+  });
+
+  // ── SEI telemetry cache ──
+  // The renderer owns the extraction; this side only persists it, so the
+  // payload shape is validated structurally rather than trusted.
+
+  ipcMain.handle('sei-cache-read', async (_event, { key }) => {
+    if (typeof key !== 'string' || !key || key.length > SEI_CACHE_MAX_KEY_CHARS)
+      return null;
+    const file = seiCacheFile(key);
+    try {
+      const parsed = JSON.parse(await fsPromises.readFile(file, 'utf8')) as {
+        points?: unknown;
+      };
+      if (!Array.isArray(parsed?.points)) return null;
+      // A read is a use: keep the mtime meaningful for eviction ordering.
+      const now = new Date();
+      await fsPromises.utimes(file, now, now).catch(() => {});
+      return parsed.points;
+    } catch {
+      return null; // missing or unreadable — both mean "not cached"
+    }
+  });
+
+  ipcMain.handle('sei-cache-write', async (_event, { key, points }) => {
+    if (typeof key !== 'string' || !key || key.length > SEI_CACHE_MAX_KEY_CHARS)
+      return { ok: false, error: 'Invalid key' };
+    if (!Array.isArray(points)) return { ok: false, error: 'Invalid points' };
+
+    try {
+      const payload = JSON.stringify({
+        version: 1,
+        savedAt: Date.now(),
+        points,
+      });
+      if (Buffer.byteLength(payload, 'utf8') > SEI_CACHE_MAX_ENTRY_BYTES) {
+        return { ok: false, error: 'Entry too large' };
+      }
+
+      await fsPromises.mkdir(seiCacheDir(), { recursive: true });
+      const target = seiCacheFile(key);
+      // Write-then-rename: a crash mid-write must not leave a truncated file
+      // behind, because the next read would happily JSON-parse half a series.
+      const tmp = `${target}.${process.pid}.tmp`;
+      await fsPromises.writeFile(tmp, payload, 'utf8');
+      await fsPromises.rename(tmp, target);
+      await pruneSeiCache();
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, error: errMsg(e) };
+    }
+  });
+
+  ipcMain.handle('sei-cache-delete', async (_event, { key }) => {
+    if (typeof key !== 'string' || !key || key.length > SEI_CACHE_MAX_KEY_CHARS)
+      return { ok: false, error: 'Invalid key' };
+    try {
+      // Deleting a clip should not leave its telemetry behind to be matched by
+      // a future clip that happens to share the fingerprint prefix.
+      await fsPromises.rm(seiCacheFile(key), { force: true });
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, error: errMsg(e) };
+    }
+  });
+
+  ipcMain.handle('sei-cache-clear', async () => {
+    try {
+      await fsPromises.rm(seiCacheDir(), { recursive: true, force: true });
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, error: errMsg(e) };
+    }
+  });
+
+  // ── Left-wheel visual candidate scan ──
+  // FFmpeg decodes tiny grayscale frames in the main process while the
+  // renderer remains responsive. Results are candidate moments for human
+  // review, not claims that contact definitely occurred.
+  ipcMain.handle(
+    'vision-scan-start',
+    async (event, request: VisionScanRequest): Promise<VisionScanResult> => {
+      try {
+        const result = await runVisionScan(
+          getFFmpegPath(),
+          getVisionModelPath(),
+          path.join(app.getPath('userData'), 'vision-cache'),
+          request,
+          (progress) => {
+            if (!event.sender.isDestroyed()) {
+              event.sender.send('vision-scan-progress', progress);
+            }
+          },
+        );
+        return { ok: true, ...result };
+      } catch (error) {
+        const canceled =
+          typeof error === 'object' &&
+          error !== null &&
+          'canceled' in error &&
+          Boolean((error as { canceled?: unknown }).canceled);
+        return { ok: false, canceled, error: errMsg(error) };
+      }
     },
+  );
+
+  ipcMain.on('vision-scan-cancel', (_event, { sessionId }) => {
+    if (typeof sessionId === 'string') cancelVisionScan(sessionId);
+  });
+
+  ipcMain.handle(
+    'vision-thumbnail',
+    async (
+      _event,
+      { filePath, seconds }: { filePath: string; seconds: number },
+    ) =>
+      getVisionThumbnail(
+        getFFmpegPath(),
+        path.join(app.getPath('userData'), 'vision-cache'),
+        filePath,
+        seconds,
+      ),
   );
 
   // ── Fast compose export (source files → filter_complex → H.264) ──

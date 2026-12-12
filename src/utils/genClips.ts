@@ -1,3 +1,4 @@
+import { isCameraVideo, normalizedSourcePath } from './clipIdentity';
 import { parseClipType, parseSaveType } from './parseFileType';
 import { readEvent } from './readEvent';
 import { sourcePathFor } from './teslaFile';
@@ -13,7 +14,7 @@ export async function genClips(
   const events = new Map<CamClip, FileLike>();
 
   for (const file of files) {
-    const isVideo = file.type === 'video/mp4';
+    const isVideo = isCameraVideo(file.name);
     if (!isVideo && file.name !== 'thumb.png' && file.name !== 'event.json')
       continue;
     const paths = (file.webkitRelativePath ?? '').split(/[\\/]/);
@@ -23,7 +24,10 @@ export async function genClips(
 
     // Saved and Sentry may share a timestamp. Group by directory, and
     // scope caches to this import even when a different drive reuses it.
-    const dir = paths.join('/');
+    const path = sourcePathFor(file);
+    const dir = path
+      ? normalizedSourcePath(path).replace(/\/[^/]+$/, '')
+      : paths.join('/');
     let clip = groups.get(dir);
     if (!clip) {
       clip = {
@@ -31,28 +35,27 @@ export async function genClips(
         name: parent,
         type: parent === 'RecentClips' ? 'recent' : parseClipType(paths.at(-2)),
         videos: [],
+        sourceFiles: [],
         sourcePaths: [],
       };
       groups.set(dir, clip);
     }
-    const path = sourcePathFor(file);
+    clip.sourceFiles!.push(file);
     if (path) clip.sourcePaths?.push(path);
     if (isVideo) clip.videos.push(file);
     else if (file.name === 'thumb.png') clip.thumb = file;
-    else if (clip.type !== 'recent') events.set(clip, file);
+    else {
+      clip.eventFile = file;
+      events.set(clip, file);
+    }
   }
 
   const clips = [...groups.values()].filter((clip) => clip.videos.length);
   for (const clip of clips) {
+    clip.videos.sort((a, b) => a.name.localeCompare(b.name));
     clip.sourcePaths = [...new Set(clip.sourcePaths)];
     if (clip.type === 'recent') {
-      // Directory enumeration order is platform-dependent.
-      clip.name = clip.videos
-        .reduce(
-          (first, file) => (file.name < first ? file.name : first),
-          clip.videos[0].name,
-        )
-        .slice(0, 19);
+      clip.name = clip.videos[0].name.slice(0, 19);
     }
   }
   // Cap concurrent event reads on removable media. Skip orphan event files.

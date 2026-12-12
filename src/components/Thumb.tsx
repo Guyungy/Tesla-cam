@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 
 import type { FileLike } from '../utils';
-import { mediaUrlFor } from '../utils';
+import { createLruMap, mediaUrlFor } from '../utils';
 
 type Props = {
   /** Pre-rendered thumb.png when the clip folder ships one */
@@ -15,21 +15,15 @@ type Props = {
 // ── Poster-frame extraction: module-level cache + small work queue ──
 // A folder can hold hundreds of clips; frames are generated only when the
 // card scrolls into view, at most GEN_CONCURRENCY at a time, once per clip.
+// The cache is bounded: each entry is a JPEG data URL retained for the life of
+// the process, so "one per clip" is really "one per clip ever scrolled past".
 
-const frameCache = new Map<string, string>();
+/** Roughly 120 frames ≈ a few MB of data URLs. */
+const FRAME_CACHE_ENTRIES = 120;
+const frameCache = createLruMap<string, string>(FRAME_CACHE_ENTRIES);
 const GEN_CONCURRENCY = 2;
-const FRAME_CACHE_MAX = 400;
 let activeJobs = 0;
 const pending: (() => void)[] = [];
-
-/** Insert a poster frame into the cache, evicting the oldest entry past the cap. */
-function cacheFrame(key: string, url: string) {
-  frameCache.set(key, url);
-  if (frameCache.size > FRAME_CACHE_MAX) {
-    const oldest = frameCache.keys().next().value;
-    if (oldest !== undefined) frameCache.delete(oldest);
-  }
-}
 
 function schedule(run: () => Promise<void>) {
   const start = () => {
@@ -130,7 +124,7 @@ export function Thumb({ file, videoFile, cacheKey }: Props) {
         }
         const dataUrl = await extractPosterFrame(videoFile);
         if (dataUrl) {
-          cacheFrame(cacheKey, dataUrl);
+          frameCache.set(cacheKey, dataUrl);
           if (!cancelled) setSrc(dataUrl);
         }
       });
