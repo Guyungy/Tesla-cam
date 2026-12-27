@@ -8,6 +8,20 @@ import type {
   ComposeProgressEvent,
 } from '../electron/composeTypes';
 import type {
+  EvidenceExportRequest,
+  EvidenceExportResult,
+} from '../electron/evidenceTypes';
+import type {
+  LampRequest,
+  LampResponse,
+  LaneRequest,
+  LaneResult,
+  QualityRequest,
+  QualityResponse,
+  VehicleRequest,
+  VehicleResult,
+} from '../electron/laneTypes';
+import type {
   VisionScanProgress,
   VisionScanRequest,
   VisionScanResult,
@@ -23,6 +37,22 @@ declare global {
       saveFile: (name: string, buffer: ArrayBuffer) => Promise<string | null>;
       showItemInFolder: (path: string) => void;
       getPathForFile: (file: File) => string;
+      scanLaneClip: (request: LaneRequest) => Promise<LaneResult>;
+      vehiclesAtFrame: (request: VehicleRequest) => Promise<VehicleResult>;
+      cancelVehiclePick: () => void;
+      lampTrace: (request: LampRequest) => Promise<LampResponse>;
+      cancelLampTrace: () => void;
+      selectEvidenceFrames: (
+        request: QualityRequest,
+      ) => Promise<QualityResponse>;
+      cancelEvidenceFrames: () => void;
+      stopLaneScan: () => void;
+      onLaneProgress: (callback: (progress: number) => void) => () => void;
+      selectEvidenceDirectory: () => Promise<string | undefined>;
+      exportEvidence: (
+        request: EvidenceExportRequest,
+      ) => Promise<EvidenceExportResult>;
+      cancelEvidence: () => void;
       trashFiles: (
         paths: string[],
         clipName: string,

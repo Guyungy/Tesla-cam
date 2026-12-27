@@ -24,9 +24,31 @@ import type {
   ComposeExportRequest,
   ComposeExportResult,
 } from './composeTypes.js';
+import { exportEvidence } from './evidenceExport.js';
+import type {
+  EvidenceExportRequest,
+  EvidenceExportResult,
+} from './evidenceTypes.js';
+import {
+  lampTrace,
+  scanLaneClip,
+  selectEvidenceFrames,
+  vehiclesAtFrame,
+} from './laneScan.js';
+import type {
+  LampRequest,
+  LampResponse,
+  LaneRequest,
+  LaneResult,
+  QualityRequest,
+  QualityResponse,
+  VehicleRequest,
+  VehicleResult,
+} from './laneTypes.js';
 import {
   pathKey,
   recycleManifest,
+  sameSource,
   snapshotSource,
   type SourceSnapshot,
   validateTrashManifest,
@@ -586,6 +608,183 @@ app.on('ready', () => {
     shell.showItemInFolder(filePath);
   });
 
+  // Each review window can have only one front-camera scan in flight.
+  const laneJobs = new Map<number, AbortController>();
+  ipcMain.on('lane-stop', (event) => {
+    if (trustedSourceEvent(event)) laneJobs.get(event.sender.id)?.abort();
+  });
+  ipcMain.handle(
+    'lane-scan',
+    async (event, request: LaneRequest): Promise<LaneResult> => {
+      const { sender } = event;
+      const id = sender.id;
+      if (!trustedSourceEvent(event) || deletingWindows.has(id))
+        return { ok: false, error: '当前无法读取原片' };
+      const previous = laneJobs.get(id);
+      if (previous && !previous.signal.aborted)
+        return { ok: false, error: '扫描任务正在进行中' };
+      const controller = new AbortController();
+      laneJobs.set(id, controller);
+      const cancel = () => controller.abort();
+      sender.once('destroyed', cancel);
+      try {
+        return await scanLaneClip(request, {
+          signal: controller.signal,
+          ffmpeg: getFFmpegPath(),
+          modelDirectory: path.dirname(getVisionModelPath()),
+          cacheDirectory: path.join(app.getPath('userData'), 'lane-cache'),
+          registry: sourceRegistry(sender),
+          progress: (value) => {
+            if (!sender.isDestroyed() && !controller.signal.aborted)
+              sender.send('lane-progress', value);
+          },
+        });
+      } catch (error) {
+        return {
+          ok: false,
+          canceled: controller.signal.aborted,
+          error: errMsg(error),
+        };
+      } finally {
+        sender.removeListener('destroyed', cancel);
+        if (laneJobs.get(id) === controller) laneJobs.delete(id);
+      }
+    },
+  );
+
+  // Interactive requests can be cancelled without invalidating the queue.
+  function interactiveJob<
+    T,
+    R extends VehicleResult | LampResponse | QualityResponse,
+  >(
+    channel: string,
+    cancelChannel: string,
+    run: (
+      request: T,
+      options: Parameters<typeof vehiclesAtFrame>[1],
+    ) => Promise<R>,
+  ) {
+    const jobs = new Map<number, AbortController>();
+    ipcMain.on(cancelChannel, (event) => {
+      if (trustedSourceEvent(event)) jobs.get(event.sender.id)?.abort();
+    });
+    ipcMain.handle(channel, async (event, request: T) => {
+      const { sender } = event;
+      const id = sender.id;
+      if (!trustedSourceEvent(event) || deletingWindows.has(id))
+        return { ok: false, error: '当前无法读取原片' };
+      jobs.get(id)?.abort();
+      const controller = new AbortController();
+      jobs.set(id, controller);
+      const abort = () => controller.abort();
+      sender.once('destroyed', abort);
+      try {
+        return await run(request, {
+          signal: controller.signal,
+          ffmpeg: getFFmpegPath(),
+          modelDirectory: path.dirname(getVisionModelPath()),
+          registry: sourceRegistry(sender),
+          cacheDirectory: path.join(app.getPath('userData'), 'lane-cache'),
+        });
+      } catch (e) {
+        return { ok: false, error: errMsg(e) };
+      } finally {
+        sender.removeListener('destroyed', abort);
+        if (jobs.get(id) === controller) jobs.delete(id);
+      }
+    });
+  }
+  interactiveJob<VehicleRequest, VehicleResult>(
+    'vehicle-pick',
+    'vehicle-cancel',
+    vehiclesAtFrame,
+  );
+  interactiveJob<LampRequest, LampResponse>(
+    'lamp-trace',
+    'lamp-cancel',
+    async (request, options) => ({
+      ok: true,
+      trace: await lampTrace(request, options),
+    }),
+  );
+
+  interactiveJob<QualityRequest, QualityResponse>(
+    'quality-frames',
+    'quality-cancel',
+    async (request, options) => ({
+      ok: true,
+      selection: await selectEvidenceFrames(request, options),
+    }),
+  );
+
+  // Output authority comes exclusively from the native directory dialog.
+  const evidenceRoots = new WeakMap<Electron.WebContents, string>();
+  const evidenceJobs = new Map<number, AbortController>();
+  ipcMain.handle('evidence-directory', async (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (!win || !trustedSourceEvent(event) || evidenceJobs.has(event.sender.id))
+      return;
+    const result = await dialog.showOpenDialog(win, {
+      properties: ['openDirectory', 'createDirectory'],
+      defaultPath: evidenceRoots.get(event.sender) ?? app.getPath('videos'),
+    });
+    if (result.canceled || !result.filePaths[0]) return;
+    const root = await fsPromises.realpath(result.filePaths[0]);
+    evidenceRoots.set(event.sender, root);
+    return root;
+  });
+  ipcMain.on('evidence-cancel', (event) => {
+    if (trustedSourceEvent(event)) evidenceJobs.get(event.sender.id)?.abort();
+  });
+  ipcMain.handle(
+    'evidence-export',
+    async (
+      event,
+      request: EvidenceExportRequest,
+    ): Promise<EvidenceExportResult> => {
+      const { sender } = event;
+      const id = sender.id;
+      const root = evidenceRoots.get(sender);
+      if (
+        !trustedSourceEvent(event) ||
+        !root ||
+        evidenceJobs.has(id) ||
+        deletingWindows.has(id)
+      )
+        return { ok: false, error: '请检查导出目录或等待当前任务完成' };
+      const controller = new AbortController();
+      const cancel = () => controller.abort();
+      sender.once('destroyed', cancel);
+      evidenceJobs.set(id, controller);
+      try {
+        if (!Array.isArray(request?.segments) || request.segments.length > 64)
+          throw new Error('前摄分段无效');
+        const registry = sourceRegistry(sender);
+        for (const segment of request.segments) {
+          const approved = registry.get(pathKey(segment.path));
+          if (!approved || !sameSource(approved, snapshotSource(segment.path)))
+            throw new Error('原片已改变或未授权，请重新导入录像');
+        }
+        const folder = await exportEvidence(
+          getFFmpegPath(),
+          root,
+          request,
+          controller.signal,
+        );
+        return { ok: true, folder };
+      } catch (error) {
+        return {
+          ok: false,
+          canceled: controller.signal.aborted,
+          error: errMsg(error),
+        };
+      } finally {
+        sender.removeListener('destroyed', cancel);
+        evidenceJobs.delete(id);
+      }
+    },
+  );
+
   ipcMain.on('authorize-source-file', (event, payload) => {
     if (!trustedSourceEvent(event)) return;
     try {
@@ -608,7 +807,12 @@ app.on('ready', () => {
     const id = event.sender.id;
     if (!win || !trustedSourceEvent(event))
       return { ok: false, error: 'Untrusted source' };
-    if (deletingWindows.has(id) || exportSessions.size || composeSessions.size)
+    if (
+      deletingWindows.has(id) ||
+      exportSessions.size ||
+      composeSessions.size ||
+      evidenceJobs.size
+    )
       return { ok: false, error: 'Another operation is active' };
     deletingWindows.add(id);
     const zh = payload?.locale === 'zh-CN';

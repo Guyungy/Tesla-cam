@@ -9,6 +9,7 @@ import {
   estimateClipMinutes,
   footageCacheKey,
   formatEventReason,
+  manualSaveTime,
   parseEventCamera,
   parseTime,
 } from '../utils';
@@ -32,7 +33,8 @@ const CAM_SHORT_KEYS: Record<CamName, TranslationKey> = {
 
 export const Clip = memo(function Clip({ item, active, onClick }: Props) {
   const { t } = useI18n();
-  const time = dayjs(parseTime(item.name));
+  const saved = manualSaveTime(item);
+  const time = saved ?? dayjs(parseTime(item.name));
   const location = item.event
     ? [item.event.city, item.event.street].filter(Boolean).join(' ') ||
       t('sidebar.unknownLocation')
@@ -46,7 +48,7 @@ export const Clip = memo(function Clip({ item, active, onClick }: Props) {
     <button
       className={clsx(
         // Fixed 72px height (p-2 + h-14) matches Sidebar virtualized row geometry
-        'group relative flex w-full gap-2.5 rounded-lg p-2 text-left transition-colors [contain-intrinsic-size:auto_72px] [content-visibility:auto]',
+        'group @container relative flex w-full gap-2.5 rounded-lg p-2 text-left transition-colors [contain-intrinsic-size:auto_72px] [content-visibility:auto]',
         active
           ? 'bg-brand-primary/[0.12] ring-brand-primary/35 ring-1'
           : 'hover:bg-white/[0.045]',
@@ -58,7 +60,7 @@ export const Clip = memo(function Clip({ item, active, onClick }: Props) {
       )}
 
       {/* Thumbnail — fixed 16:9 ratio */}
-      <div className="relative h-14 w-24 flex-shrink-0 overflow-hidden rounded-md bg-neutral-800 ring-1 ring-white/[0.06]">
+      <div className="relative h-14 w-24 flex-shrink-0 overflow-hidden rounded-md bg-neutral-800 ring-1 ring-white/[0.06] @max-[240px]:w-16">
         <Thumb
           file={item.thumb}
           videoFile={
@@ -80,7 +82,16 @@ export const Clip = memo(function Clip({ item, active, onClick }: Props) {
       <div className="flex min-w-0 flex-1 flex-col justify-center gap-0.5">
         <div className="flex items-center justify-between gap-1.5">
           <span className="truncate text-[13px] font-semibold text-neutral-100 tabular-nums">
-            {time.format(t('format.clipDate'))}
+            {saved ? (
+              <>
+                <span className="hidden @[275px]:inline">
+                  {saved.format('MM/DD')}{' '}
+                </span>
+                {saved.format('HH:mm:ss')}
+              </>
+            ) : (
+              time.format(t('format.clipDate'))
+            )}
           </span>
           <ClipType clip={item} />
         </div>

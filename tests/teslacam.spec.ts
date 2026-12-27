@@ -4,12 +4,46 @@ import path from 'node:path';
 import { expect, test } from '@playwright/test';
 
 import { TeslaLibrary, teslaRootFor } from '../electron/teslacam';
+import {
+  calcEventSeconds,
+  manualSaveTime,
+} from '../src/utils/calcEventSeconds';
 import { genClips } from '../src/utils/genClips';
 import { parseSaveType } from '../src/utils/parseFileType';
+import { parseEvent } from '../src/utils/readEvent';
 import { teslacamUrl, TeslaFile } from '../src/utils/teslaFile';
+import type { CamClip, CamFootage } from '../src/utils/types';
 
 const stamp = '2026-10-01_11-22-33';
 const name = stamp + '-front.mp4';
+
+test('manual save uses the recorded clock and actual segment offsets', () => {
+  const clip: CamClip = {
+    name: '2026-10-01_11-23-38',
+    videos: [],
+    saveType: 'manual',
+    event: parseEvent({ timestamp: '2026-10-01T11:23:37' }),
+  };
+  const footage: CamFootage = {
+    urls: [],
+    duration: 64.6,
+    segments: [
+      { name: stamp, startSeconds: 0, duration: 60.2 },
+      { name: '2026-10-01_11-23-33', startSeconds: 60.2, duration: 4.4 },
+    ],
+  };
+  expect(manualSaveTime(clip)?.format('HH:mm:ss')).toBe('11:23:37');
+  expect(calcEventSeconds(clip, footage)).toBeCloseTo(64.2);
+  const markAt = (timestamp: string) =>
+    calcEventSeconds({ ...clip, event: parseEvent({ timestamp }) }, footage);
+  expect(markAt('2026-10-01T11:22:33')).toBe(0);
+  expect(markAt('2026-10-01T11:23:33')).toBe(60.2);
+  expect(markAt('2026-10-01T11:23:38')).toBe(footage.duration);
+  expect(markAt('2026-10-01T11:23:39')).toBeUndefined();
+  expect(markAt('2026-10-01T11:22:32')).toBeUndefined();
+  expect(markAt('invalid')).toBeUndefined();
+  expect(markAt('')).toBeUndefined();
+});
 
 test('manual saves include the multifunction button and exclude Sentry', () => {
   const event = {

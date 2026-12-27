@@ -33,6 +33,8 @@ export const locales = {
     'viewer.deleting': '删除中...',
     'viewer.exporting': '导出中...',
     'viewer.jumpToEvent': '跳转到事件',
+    'viewer.reviewSave': '跳转到手动保存前 5 秒',
+    'viewer.saveOutsideFootage': '保存时刻不在现有录像范围内',
     'viewer.clearInOut': '清除',
     'viewer.hardBraking': '急刹车',
     'viewer.aiCandidateMark': 'AI 排查候选',
@@ -288,6 +290,9 @@ export const locales = {
     'viewer.deleting': 'Deleting...',
     'viewer.exporting': 'Exporting...',
     'viewer.jumpToEvent': 'Jump to Event',
+    'viewer.reviewSave': 'Jump to 5 seconds before the manual save',
+    'viewer.saveOutsideFootage':
+      'Save time falls outside the available footage',
     'viewer.clearInOut': 'Clear',
     'viewer.hardBraking': 'Hard braking',
     'viewer.aiCandidateMark': 'AI candidate',

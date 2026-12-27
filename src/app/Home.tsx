@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { MdFolderOpen, MdLockOutline, MdUsb } from 'react-icons/md';
 
 import type { VisionCandidate } from '../../electron/visionTypes';
+import { EvidenceWorkspace } from '../components/evidence/EvidenceWorkspace';
 import { Sidebar } from '../components/Sidebar';
 import { TitleBar } from '../components/TitleBar';
 import { Toast } from '../components/Toast';
@@ -44,6 +45,11 @@ export function Home({
 }: Props) {
   const { t, locale } = useI18n();
   const { appSettings } = useAppSettings();
+  const [evidenceOpen, setEvidenceOpen] = useState(false);
+  const manualClips = useMemo(
+    () => items.filter((item) => item.saveType === 'manual'),
+    [items],
+  );
   const [selection, setSelection] = useState<ClipSelection>({ revision: 0 });
   const loaderRef = useRef<ReturnType<typeof createClipLoader> | null>(null);
   if (!loaderRef.current)
@@ -233,6 +239,7 @@ export function Home({
   const deleteClipRef = useRef(handleDeleteClip);
   deleteClipRef.current = handleDeleteClip;
   useEffect(() => {
+    if (evidenceOpen) return;
     const onKeyDown = (event: KeyboardEvent) => {
       const target = event.target instanceof Element ? event.target : null;
       if (
@@ -255,7 +262,7 @@ export function Home({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [loader, selectRelativeClip]);
+  }, [loader, selectRelativeClip, evidenceOpen]);
   const handleClipEnded = useCallback(() => {
     if (appSettings.autoAdvance) selectRelativeClip(1);
   }, [appSettings.autoAdvance, selectRelativeClip]);
@@ -273,6 +280,21 @@ export function Home({
     setWheelScanOpen((v) => !v);
   }, []);
 
+  if (evidenceOpen && manualClips.length) {
+    return (
+      <div className="bg-surface-base flex h-screen flex-col overflow-hidden">
+        <TitleBar />
+        <EvidenceWorkspace
+          items={items}
+          clips={manualClips}
+          initialClip={clip}
+          onClose={() => setEvidenceOpen(false)}
+          onBusy={handleExportingChange}
+        />
+      </div>
+    );
+  }
+
   return (
     <div className="bg-surface-base flex h-screen w-screen flex-col overflow-hidden text-gray-200">
       <Toast message={toastMsg} onClose={closeToast} />
@@ -283,6 +305,17 @@ export function Home({
           activeClip={clip}
           currentFolder={lastFolder}
           onSelect={loadClip}
+          evidenceCount={manualClips.length}
+          onEvidence={
+            wheelScanSummary.scanning
+              ? undefined
+              : () => {
+                  if (!deletingRef.current && !exportingRef.current) {
+                    setWheelScanOpen(false);
+                    setEvidenceOpen(true);
+                  }
+                }
+          }
           onOpenFolder={openFolder}
           onVisibleItemsChange={handleVisibleItems}
         />

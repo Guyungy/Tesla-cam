@@ -9,6 +9,7 @@ type Props = {
   value?: number;
   max?: number;
   mark?: number;
+  manual?: boolean;
   exportIn?: number;
   exportOut?: number;
   speedData?: SEIDataPoint[];
@@ -47,6 +48,7 @@ export function Progress({
   value = 0,
   max = 1,
   mark,
+  manual,
   exportIn,
   exportOut,
   speedData,
@@ -268,13 +270,13 @@ export function Progress({
           )}
         </div>
 
-        {/* Event marker (Sentry / AEB) */}
+        {/* Event marker */}
         {markPercent !== undefined && (
           <div
-            className="bg-brand-primary pointer-events-none absolute -top-1 -bottom-1 z-10 w-[2px] rounded-full shadow-[0_0_8px_rgba(232,33,39,0.85)]"
+            className={`pointer-events-none absolute -top-1 -bottom-1 z-10 w-[2px] -translate-x-1/2 rounded-full bg-current shadow-[0_0_8px_currentColor] ${manual ? 'text-emerald-400' : 'text-brand-primary'}`}
             style={{ left: `${markPercent}%` }}
           >
-            <div className="bg-brand-primary absolute -top-1 left-1/2 h-2 w-2 -translate-x-1/2 rounded-full ring-1 ring-black" />
+            <div className="absolute -top-1 left-1/2 h-2 w-2 -translate-x-1/2 rounded-full bg-current ring-1 ring-black" />
           </div>
         )}
 

@@ -50,6 +50,7 @@ import {
   formatDuration,
   genAllMapLinks,
   IDENTITY_ZOOM,
+  manualSaveTime,
   parseEventCamera,
   parseTime,
   type PlayerState,
@@ -273,7 +274,14 @@ export function Viewer({
   }, [clip.event, t]);
 
   const clipPlayedSeconds = segment.startSeconds + segmentPlayedSeconds;
-  const eventSeconds = calcEventSeconds(clip, footage);
+  const saved = useMemo(() => manualSaveTime(clip), [clip]);
+  const markerSeconds = useMemo(
+    () => calcEventSeconds(clip, footage),
+    [clip, footage],
+  );
+  // A manual save normally ends the recording. Keep automatic seeking and
+  // event shortcuts for incidents, with an explicit replay button for saves.
+  const eventSeconds = saved ? undefined : markerSeconds;
 
   const footageStartMs = useMemo(() => {
     const first = footage.segments[0];
@@ -1190,7 +1198,8 @@ export function Viewer({
             <Progress
               value={clipPlayedSeconds}
               max={footage.duration}
-              mark={eventSeconds}
+              mark={markerSeconds}
+              manual={!!saved}
               exportIn={exportIn}
               exportOut={exportOut}
               speedData={seiSeries}
@@ -1207,6 +1216,24 @@ export function Viewer({
           <span className="w-11 text-right text-neutral-500">
             {formatDuration(footage.duration)}
           </span>
+          {saved && (
+            <button
+              type="button"
+              disabled={markerSeconds === undefined}
+              onClick={() =>
+                markerSeconds !== undefined &&
+                seek(Math.max(0, markerSeconds - 5))
+              }
+              title={t(
+                markerSeconds === undefined
+                  ? 'viewer.saveOutsideFootage'
+                  : 'viewer.reviewSave',
+              )}
+              className="shrink-0 rounded-md bg-emerald-500/15 px-2 py-1 text-emerald-300 enabled:hover:bg-emerald-500/25"
+            >
+              {t('clipType.manual')} {saved.format('HH:mm:ss')}
+            </button>
+          )}
         </div>
 
         {/* Conditional Export Details Row — only shown when IN/OUT is active or exporting */}

@@ -246,7 +246,7 @@ test.describe('real TeslaCam drive', () => {
       expect(clip.event?.timestamp).toBe(raw.timestamp);
       expect(clip.event?.reason).toBe(raw.reason);
 
-      // saveType drives the auto-jump offset and the "manual" no-marker rule
+      // saveType distinguishes manual save markers from incident auto-seeks.
       if (raw.reason === 'vehicle_auto_emergency_braking') {
         expect(clip.saveType).toBe('aeb');
       } else if (String(raw.reason).startsWith('user_interaction_dashcam')) {
@@ -381,13 +381,12 @@ test.describe('real TeslaCam drive', () => {
       const footage = await genFootage(clip.videos);
       const at = calcEventSeconds(clip, footage);
 
-      if (clip.saveType === 'manual') {
-        expect(at, 'manual saves get no marker').toBeUndefined();
-      } else if (at !== undefined) {
+      if (at !== undefined) {
         expect(at).toBeGreaterThanOrEqual(0);
         expect(at).toBeLessThanOrEqual(footage.duration);
-        // The mark is placed before the recorded event moment, never after
-        expect(at).toBeLessThan(footage.duration);
+        // A manual save can coincide with the end of the final segment.
+        if (clip.saveType !== 'manual')
+          expect(at).toBeLessThan(footage.duration);
       }
       checked++;
       console.log(

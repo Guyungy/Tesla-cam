@@ -56,7 +56,7 @@ function codecForFormat(format: string): VideoCodec {
  * Walk the boxes in `[start, end)`. Stops on the first malformed length rather
  * than throwing: a container we cannot parse is reported as `unknown`, not fatal.
  */
-function* iterBoxes(
+export function* iterBoxes(
   data: Uint8Array,
   view: DataView,
   start: number,
@@ -80,7 +80,7 @@ function* iterBoxes(
   }
 }
 
-function firstChild(
+export function firstChild(
   data: Uint8Array,
   view: DataView,
   parent: Box,
@@ -146,15 +146,13 @@ export function detectCodecFromBuffer(mp4: Uint8Array): VideoCodec {
   return detectCodecFromMoov(mp4.subarray(moov.start, moov.end));
 }
 
-/**
- * Probe a file's codec without loading it: walk top-level boxes and read only `moov`.
- * Never throws — an unreadable container reports `unknown`.
- */
-export async function probeCodecFromFile(file: FileLike): Promise<VideoCodec> {
+/** Skip the media payload and read a bounded prefix of the movie metadata. */
+export async function readMoovFromFile(file: FileLike, signal?: AbortSignal) {
   try {
     const fileSize = file.size;
     let pos = 0;
-    while (pos + 8 <= fileSize) {
+    for (let i = 0; i < 256 && pos + 8 <= fileSize; i++) {
+      if (signal?.aborted) return;
       const headerBuf = await file
         .slice(pos, Math.min(pos + 16, fileSize))
         .arrayBuffer();
@@ -179,17 +177,20 @@ export async function probeCodecFromFile(file: FileLike): Promise<VideoCodec> {
 
       if (type === 'moov') {
         const take = Math.min(size - header, MOOV_READ_LIMIT);
-        const moov = new Uint8Array(
+        return new Uint8Array(
           await file.slice(pos + header, pos + header + take).arrayBuffer(),
         );
-        return detectCodecFromMoov(moov);
       }
       pos += size;
     }
   } catch {
-    /* Unreadable container — report unknown rather than failing the load. */
+    /* Unreadable container. Callers fall back to an unknown codec or frame rate. */
   }
-  return 'unknown';
+}
+
+export async function probeCodecFromFile(file: FileLike): Promise<VideoCodec> {
+  const moov = await readMoovFromFile(file);
+  return moov ? detectCodecFromMoov(moov) : 'unknown';
 }
 
 /**

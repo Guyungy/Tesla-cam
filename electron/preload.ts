@@ -4,6 +4,13 @@ import type {
   ComposeExportRequest,
   ComposeProgressEvent,
 } from './composeTypes.js';
+import type { EvidenceExportRequest } from './evidenceTypes.js';
+import type {
+  LampRequest,
+  LaneRequest,
+  QualityRequest,
+  VehicleRequest,
+} from './laneTypes.js';
 import type {
   VisionScanProgress,
   VisionScanRequest,
@@ -39,6 +46,28 @@ contextBridge.exposeInMainWorld('electronAPI', {
   showItemInFolder: (path: string) =>
     ipcRenderer.invoke('show-item-in-folder', path),
   getPathForFile: getSelectedPath,
+  vehiclesAtFrame: (request: VehicleRequest) =>
+    ipcRenderer.invoke('vehicle-pick', request),
+  cancelVehiclePick: () => ipcRenderer.send('vehicle-cancel'),
+  lampTrace: (request: LampRequest) =>
+    ipcRenderer.invoke('lamp-trace', request),
+  cancelLampTrace: () => ipcRenderer.send('lamp-cancel'),
+  selectEvidenceFrames: (request: QualityRequest) =>
+    ipcRenderer.invoke('quality-frames', request),
+  cancelEvidenceFrames: () => ipcRenderer.send('quality-cancel'),
+  scanLaneClip: (request: LaneRequest) =>
+    ipcRenderer.invoke('lane-scan', request),
+  stopLaneScan: () => ipcRenderer.send('lane-stop'),
+  onLaneProgress: (callback: (progress: number) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, value: number) =>
+      callback(value);
+    ipcRenderer.on('lane-progress', listener);
+    return () => ipcRenderer.removeListener('lane-progress', listener);
+  },
+  selectEvidenceDirectory: () => ipcRenderer.invoke('evidence-directory'),
+  exportEvidence: (request: EvidenceExportRequest) =>
+    ipcRenderer.invoke('evidence-export', request),
+  cancelEvidence: () => ipcRenderer.send('evidence-cancel'),
   trashFiles: (paths: string[], clipName: string, locale?: string) => {
     if (
       !Array.isArray(paths) ||

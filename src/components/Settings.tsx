@@ -40,7 +40,12 @@ export function Settings({ open, onClose }: Props) {
   ];
 
   return (
-    <div className="animate-fade-in fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={t('settings.title')}
+      className="animate-fade-in fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm"
+    >
       <div className="bg-surface-panel w-80 rounded-xl border border-white/10 p-6 shadow-2xl">
         <div className="mb-6 flex items-center justify-between">
           <h3 className="text-lg font-bold text-white">

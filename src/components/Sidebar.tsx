@@ -2,7 +2,7 @@ import clsx from 'clsx';
 import dayjs from 'dayjs';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FaFilter, FaSearch } from 'react-icons/fa';
-import { MdFolderOpen } from 'react-icons/md';
+import { MdFolderOpen, MdOutlineVideoLibrary } from 'react-icons/md';
 import { VscClose } from 'react-icons/vsc';
 
 import { useI18n } from '../i18n';
@@ -11,6 +11,7 @@ import {
   clipIdentity,
   formatEventReason,
   layoutRows,
+  manualSaveTime,
   parseTime,
   rowIndexAt,
   visibleRange,
@@ -23,6 +24,8 @@ type Props = {
   currentFolder?: string | null;
   onSelect: (clip: CamClip) => void;
   onOpenFolder: () => void;
+  onEvidence?: () => void;
+  evidenceCount?: number;
   onVisibleItemsChange?: (items: CamClip[]) => void;
 };
 
@@ -61,9 +64,11 @@ export function Sidebar({
   currentFolder,
   onSelect,
   onOpenFolder,
+  onEvidence,
+  evidenceCount,
   onVisibleItemsChange,
 }: Props) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [filter, setFilter] = useState<FilterType>('all');
   const [search, setSearch] = useState('');
 
@@ -124,6 +129,9 @@ export function Sidebar({
       return (
         name.includes(searchLower) ||
         formattedName.includes(searchLower) ||
+        !!manualSaveTime(item)
+          ?.format('MM/DD HH:mm:ss')
+          .includes(searchLower) ||
         city.includes(searchLower) ||
         street.includes(searchLower) ||
         reason.includes(searchLower) ||
@@ -145,8 +153,7 @@ export function Sidebar({
     const groupMap = new Map<string, DateGroup & { sortKey: string }>();
 
     for (const clip of filteredItems) {
-      const timeStr = parseTime(clip.name);
-      const d = dayjs(timeStr);
+      const d = manualSaveTime(clip) ?? dayjs(parseTime(clip.name));
       const dayStart = d.startOf('day');
       const dateKey = d.format('YYYY-MM-DD');
 
@@ -329,6 +336,21 @@ export function Sidebar({
             </span>
           )}
         </button>
+
+        {!!evidenceCount && (
+          <button
+            type="button"
+            disabled={!onEvidence}
+            onClick={onEvidence}
+            className="flex items-center gap-2 rounded-lg bg-emerald-500/10 px-3 py-2 text-xs font-medium text-emerald-300 ring-1 ring-emerald-400/20 hover:bg-emerald-500/20 disabled:opacity-50"
+          >
+            <MdOutlineVideoLibrary size={16} />
+            {locale === 'zh-CN' ? '变道取证' : 'Lane review'}
+            <span className="ml-auto text-[11px] tabular-nums">
+              {locale === 'zh-CN' ? '手动保存' : 'Manual'} · {evidenceCount}
+            </span>
+          </button>
+        )}
 
         {/* Search Input with Instant Clear */}
         <div className="relative">
